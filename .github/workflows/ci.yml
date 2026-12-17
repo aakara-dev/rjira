@@ -15,11 +15,9 @@ env:
 
 jobs:
   check:
-    strategy:
-      fail-fast: true
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # Ubuntu only: macOS runners can queue for a long time, and release.yml
+    # still lints and tests on macOS before building the Mac binaries.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
