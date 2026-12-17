@@ -35,15 +35,10 @@ class Rjira < Formula
   version "$version"
   license "MIT"
 
+  # Apple Silicon only; no Intel Mac build is released.
   on_macos do
-    on_arm do
-      url "$(url aarch64-apple-darwin)"
-      sha256 "$(sha aarch64-apple-darwin)"
-    end
-    on_intel do
-      url "$(url x86_64-apple-darwin)"
-      sha256 "$(sha x86_64-apple-darwin)"
-    end
+    url "$(url aarch64-apple-darwin)"
+    sha256 "$(sha aarch64-apple-darwin)"
   end
 
   on_linux do

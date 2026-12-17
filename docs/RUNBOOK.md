@@ -5,7 +5,7 @@
 
 ## What this does
 A `v*` tag on `aakara-dev/rjira` makes `.github/workflows/release.yml` build
-rjira for 4 targets and publish a GitHub release. `scripts/update-tap.sh`
+rjira for 3 targets (Apple Silicon macOS, Linux arm64 and x86_64) and publish a GitHub release. `scripts/update-tap.sh`
 then points the Homebrew formula at it. If the release or the formula breaks,
 `brew install aakara-dev/tap/rjira` fails or keeps installing the old version.
 Nothing else depends on it.
@@ -61,12 +61,12 @@ git tag v0.2.0
 git push origin main v0.2.0
 gh run watch -R aakara-dev/rjira  # pick the "release" run; takes about 10 minutes
 ```
-Expect all jobs green: `draft`, 4 × `build`, `publish`.
+Expect all jobs green: `draft`, 3 × `build`, `publish`.
 
 ```bash
 gh release view v0.2.0 -R aakara-dev/rjira --json isDraft,assets --jq '{isDraft, n: (.assets|length)}'
 ```
-Expect `{"isDraft":false,"n":8}` (4 archives + 4 `.sha256`).
+Expect `{"isDraft":false,"n":6}` (3 archives + 3 `.sha256`).
 
 Then point the formula at the release:
 ```bash

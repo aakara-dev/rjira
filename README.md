@@ -9,7 +9,7 @@ It replaces `jt` (Go). Your jt config and `JT_API_TOKEN` keep working; see
 
 ## 1. Install
 
-**Homebrew (macOS and Linux, Apple Silicon or Intel):**
+**Homebrew (macOS on Apple Silicon; Linux on ARM or x86_64):**
 
 ```sh
 brew install aakara-dev/tap/rjira
@@ -276,7 +276,7 @@ It starts with DATA-1..3; state is lost when it exits.
 ```sh
 # bump version in Cargo.toml, commit, then:
 git tag v0.2.0 && git push origin main v0.2.0
-gh run watch                                  # builds 4 targets, publishes the release
+gh run watch                                  # builds 3 targets, publishes the release
 scripts/update-tap.sh v0.2.0                  # writes Formula/rjira.rb in aakara-dev/homebrew-tap
 brew update && brew upgrade rjira
 ```
