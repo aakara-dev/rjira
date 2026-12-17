@@ -741,8 +741,37 @@ fn print_issue(cfg: &Config, i: &Issue) {
     );
     row("Labels", &f.labels.join(", "));
     row("Updated", f.updated.as_deref().unwrap_or(""));
+    if let Some(w) = &f.watches {
+        let you = if w.is_watching { " (you)" } else { "" };
+        row("Watchers", &format!("{}{you}", w.watch_count));
+    }
     if let Some(d) = &f.description {
         println!("\n{}", adf::to_lines(d).join("\n"));
+    }
+    let brief = |rel: &str, o: &Issue| {
+        println!(
+            "  {rel:<16} {}  {}  [{}]",
+            o.key,
+            o.fields.summary,
+            o.status()
+        )
+    };
+    if !f.issue_links.is_empty() {
+        println!("\n--- Links ---");
+        for l in &f.issue_links {
+            if let Some(o) = &l.outward_issue {
+                brief(&l.kind.outward, o);
+            }
+            if let Some(o) = &l.inward_issue {
+                brief(&l.kind.inward, o);
+            }
+        }
+    }
+    if !f.subtasks.is_empty() {
+        println!("\n--- Sub-tasks ---");
+        for st in &f.subtasks {
+            brief("sub-task", st);
+        }
     }
     if let Some(c) = &f.comment {
         println!("\n--- Comments ({}) ---", c.total);

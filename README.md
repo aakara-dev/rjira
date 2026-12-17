@@ -217,6 +217,19 @@ The UI is pure state (`src/tui/app.rs`): keys queue jobs, worker threads call
 Jira, and results come back as messages. Tests in `src/tui/tests.rs` drive it
 against a fake backend and assert on the rendered screen.
 
+`tests/cli.rs` runs the real binary against a stateful fake Jira
+(`tests/fake_jira/`). The fake checks credentials and request bodies like
+Cloud does, so every write (create, edit, move, comment, assign, worklog,
+watch, link, sprint, rank, delete) is exercised end to end without a real
+site. To try the UI against it:
+
+```sh
+cargo run --example fake_jira -- 8089 > /tmp/fake-jira.yml   # logs requests to stderr
+RJIRA_CONFIG_FILE=/tmp/fake-jira.yml RJIRA_API_TOKEN=fake-token cargo run
+```
+
+It starts with DATA-1..3; state is lost when it exits.
+
 ### Releasing
 
 ```sh

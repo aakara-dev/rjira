@@ -712,4 +712,9 @@ fn create_issue_form() {
         h.fake.calls()
     );
     assert!(has(&h, "issue DATA-99"), "the new issue opens");
+    assert!(
+        h.effects.is_empty(),
+        "typing in the form must not open or copy anything: {:?}",
+        h.effects
+    );
 }
