@@ -1,6 +1,8 @@
 mod auth;
+mod backend;
 mod config;
 mod jira;
+mod tui;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 
@@ -133,14 +135,22 @@ fn run(cli: Cli) -> Result<()> {
             println!("rjira {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some(Cmd::Ui { key: _ }) | None => {
+        Some(Cmd::Ui { key }) => ui(sel, key),
+        None => {
             if !std::io::stdout().is_terminal() {
                 Cli::command().print_help()?;
                 return Ok(());
             }
-            bail!("the terminal UI is not built yet")
+            ui(sel, None)
         }
     }
+}
+
+fn ui(sel: Option<&str>, key: Option<String>) -> Result<()> {
+    let (cfg, client) = connect()?;
+    let project = cfg.project_key(sel);
+    let app = tui::App::new(cfg, project, key);
+    tui::run(app, std::sync::Arc::new(client))
 }
 
 fn load() -> Result<(Config, std::path::PathBuf)> {

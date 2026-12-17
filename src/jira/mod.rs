@@ -6,5 +6,5 @@ pub mod types;
 #[cfg(test)]
 pub mod testserver;
 
-pub use client::{ApiError, Client};
+pub use client::Client;
 pub use types::*;
