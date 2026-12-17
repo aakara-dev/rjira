@@ -1,6 +1,7 @@
 //! Terminal UI. The App is pure state: key presses queue `Job`s (network) and
-//! `Effect`s (browser, clipboard); the runner executes them and feeds results
-//! back as `Msg`s. Tests drive the same App synchronously against a fake.
+//! `Effect`s (browser, clipboard, $EDITOR); the runner executes them and feeds
+//! results back as `Msg`s. Tests drive the same App synchronously against a
+//! fake.
 
 mod app;
 mod render;
@@ -13,16 +14,18 @@ use std::io::Write;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
 };
 use ratatui::crossterm::execute;
+use serde_json::Value;
 
-pub use app::App;
+pub use app::{App, branch_name, parse_worklog};
+pub use time::now as now_unix;
 
 use crate::backend::Backend;
-use crate::jira::{Issue, SearchPage, Transition, User};
+use crate::jira::{Issue, IssueTypeInfo, LinkType, SearchPage, Sprint, Transition, User, adf};
 
 /// Work that talks to Jira. `run` is called on a worker thread.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,8 +42,10 @@ pub enum Job {
     Transitions {
         key: String,
     },
+    /// Applies the transition `id` to the first key and the transition with
+    /// the same name to the others (bulk moves).
     Transition {
-        key: String,
+        keys: Vec<String>,
         id: String,
         name: String,
     },
@@ -49,7 +54,7 @@ pub enum Job {
         text: String,
     },
     Assign {
-        key: String,
+        keys: Vec<String>,
         account: Option<String>,
         label: String,
     },
@@ -65,6 +70,64 @@ pub enum Job {
     QuickSearch {
         seq: u64,
         jql: String,
+    },
+    Edit {
+        key: String,
+        fields: Value,
+        what: String,
+    },
+    SetDescription {
+        key: String,
+        text: String,
+    },
+    /// Loads the description so $EDITOR can start from it.
+    DescriptionForEdit {
+        key: String,
+    },
+    IssueTypes {
+        project: String,
+    },
+    Create {
+        project: String,
+        kind: String,
+        summary: String,
+        description: String,
+    },
+    Worklog {
+        key: String,
+        spent: String,
+        comment: String,
+    },
+    Watch {
+        keys: Vec<String>,
+        account: String,
+        watch: bool,
+    },
+    LinkTypes,
+    Link {
+        inward: String,
+        outward: String,
+        type_name: String,
+        label: String,
+    },
+    Delete {
+        key: String,
+    },
+    Sprints {
+        board: u64,
+    },
+    MoveToSprint {
+        keys: Vec<String>,
+        sprint: u64,
+        name: String,
+    },
+    MoveToBacklog {
+        keys: Vec<String>,
+    },
+    Rank {
+        keys: Vec<String>,
+        before: Option<String>,
+        after: Option<String>,
     },
 }
 
@@ -92,11 +155,26 @@ pub enum Msg {
         seq: u64,
         issues: Result<Vec<Issue>, String>,
     },
-    /// A write finished; `changed` names the issue to refresh.
-    Done {
+    EditText {
+        key: String,
         text: Result<String, String>,
-        changed: String,
     },
+    IssueTypes(Result<Vec<IssueTypeInfo>, String>),
+    Created(Result<String, String>),
+    LinkTypes(Result<Vec<LinkType>, String>),
+    Sprints(Result<Vec<Sprint>, String>),
+    /// A write finished; lists and the open issue are refreshed.
+    Done(Result<String, String>),
+    /// An issue is gone; views showing it are closed.
+    Deleted(Result<String, String>),
+}
+
+/// What text from $EDITOR is for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditFor {
+    Description { key: String },
+    Comment { key: String },
+    CreateDescription,
 }
 
 /// Side effects outside Jira, run by the runner (and inspected by tests).
@@ -104,19 +182,39 @@ pub enum Msg {
 pub enum Effect {
     Open(String),
     Copy(String),
+    Editor { purpose: EditFor, text: String },
+}
+
+fn each(keys: &[String], mut f: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let mut failed = Vec::new();
+    for k in keys {
+        if let Err(e) = f(k) {
+            failed.push(format!("{k}: {e:#}"));
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        bail!(failed.join("; "))
+    }
+}
+
+fn label(keys: &[String]) -> String {
+    match keys {
+        [one] => one.clone(),
+        _ => format!("{} issues", keys.len()),
+    }
 }
 
 impl Job {
     pub fn run(self, b: &dyn Backend) -> Msg {
         let e = |e: anyhow::Error| format!("{e:#}");
+        let done = |r: Result<()>, ok: String| Msg::Done(r.map(|_| ok).map_err(e));
         match self {
             Job::Search { list, jql, token } => {
                 let append = token.is_some();
-                Msg::Searched {
-                    list,
-                    append,
-                    page: b.search(&jql, token.as_deref(), 50).map_err(e),
-                }
+                let page = b.search(&jql, token.as_deref(), 50).map_err(e);
+                Msg::Searched { list, append, page }
             }
             Job::Issue { key } => Msg::Issue {
                 issue: b.issue(&key).map(Box::new).map_err(e),
@@ -127,31 +225,30 @@ impl Job {
                 list: b.transitions(&key).map_err(e),
                 key,
             },
-            Job::Transition { key, id, name } => Msg::Done {
-                text: b
-                    .transition(&key, &id)
-                    .map(|_| format!("{key} → {name}"))
-                    .map_err(e),
-                changed: key,
-            },
-            Job::Comment { key, text } => Msg::Done {
-                text: b
-                    .comment(&key, &text)
-                    .map(|_| format!("commented on {key}"))
-                    .map_err(e),
-                changed: key,
-            },
+            Job::Transition { keys, id, name } => {
+                let r = each(&keys, |k| {
+                    if k == keys[0] {
+                        return b.transition(k, &id);
+                    }
+                    let ts = b.transitions(k)?;
+                    match ts.iter().find(|t| t.name == name) {
+                        Some(t) => b.transition(k, &t.id),
+                        None => bail!("no {name:?} transition"),
+                    }
+                });
+                done(r, format!("{} → {name}", label(&keys)))
+            }
+            Job::Comment { key, text } => {
+                done(b.comment(&key, &text), format!("commented on {key}"))
+            }
             Job::Assign {
-                key,
+                keys,
                 account,
-                label,
-            } => Msg::Done {
-                text: b
-                    .assign(&key, account.as_deref())
-                    .map(|_| format!("{key} assigned to {label}"))
-                    .map_err(e),
-                changed: key,
-            },
+                label: who,
+            } => done(
+                each(&keys, |k| b.assign(k, account.as_deref())),
+                format!("{} assigned to {who}", label(&keys)),
+            ),
             Job::AssignableUsers {
                 seq,
                 project,
@@ -168,30 +265,123 @@ impl Job {
                 seq,
                 issues: b.search(&jql, None, 20).map(|p| p.issues).map_err(e),
             },
+            Job::Edit { key, fields, what } => {
+                done(b.edit(&key, fields), format!("{key}: {what} updated"))
+            }
+            Job::SetDescription { key, text } => done(
+                b.set_description(&key, &text),
+                format!("{key}: description updated"),
+            ),
+            Job::DescriptionForEdit { key } => {
+                let text = b.issue(&key).map(|i| {
+                    i.fields
+                        .description
+                        .as_ref()
+                        .map(|d| adf::to_lines(d).join("\n"))
+                        .unwrap_or_default()
+                });
+                Msg::EditText {
+                    key,
+                    text: text.map_err(e),
+                }
+            }
+            Job::IssueTypes { project } => Msg::IssueTypes(b.issue_types(&project).map_err(e)),
+            Job::Create {
+                project,
+                kind,
+                summary,
+                description,
+            } => Msg::Created(b.create(&project, &kind, &summary, &description).map_err(e)),
+            Job::Worklog {
+                key,
+                spent,
+                comment,
+            } => done(
+                b.worklog(&key, &spent, &comment),
+                format!("logged {spent} on {key}"),
+            ),
+            Job::Watch {
+                keys,
+                account,
+                watch,
+            } => done(
+                each(&keys, |k| b.watch(k, &account, watch)),
+                format!(
+                    "{} {}",
+                    if watch {
+                        "watching"
+                    } else {
+                        "stopped watching"
+                    },
+                    label(&keys)
+                ),
+            ),
+            Job::LinkTypes => Msg::LinkTypes(b.link_types().map_err(e)),
+            Job::Link {
+                inward,
+                outward,
+                type_name,
+                label,
+            } => done(b.link(&inward, &outward, &type_name), label),
+            Job::Delete { key } => Msg::Deleted(b.delete(&key).map(|_| key).map_err(e)),
+            Job::Sprints { board } => Msg::Sprints(b.sprints(board, "active,future").map_err(e)),
+            Job::MoveToSprint { keys, sprint, name } => done(
+                b.move_to_sprint(sprint, &keys),
+                format!("{} → {name}", label(&keys)),
+            ),
+            Job::MoveToBacklog { keys } => done(
+                b.move_to_backlog(&keys),
+                format!("{} → backlog", label(&keys)),
+            ),
+            Job::Rank {
+                keys,
+                before,
+                after,
+            } => done(
+                b.rank(&keys, before.as_deref(), after.as_deref()),
+                format!("ranked {}", label(&keys)),
+            ),
         }
     }
 }
 
-fn apply_effect(effect: Effect) -> Option<String> {
-    match effect {
-        Effect::Open(url) => open::that(&url)
-            .err()
-            .map(|e| format!("cannot open browser: {e}")),
-        Effect::Copy(text) => {
-            let native = arboard::Clipboard::new().and_then(|mut c| c.set_text(text.clone()));
-            if native.is_err() {
-                // No clipboard (SSH, headless Linux): OSC 52 asks the terminal to copy.
-                let mut out = std::io::stdout();
-                let _ = write!(
-                    out,
-                    "\x1b]52;c;{}\x07",
-                    crate::jira::client::base64(text.as_bytes())
-                );
-                let _ = out.flush();
-            }
-            None
-        }
+pub fn copy(text: &str) {
+    let native = arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_owned()));
+    if native.is_err() {
+        // No clipboard (SSH, headless Linux): OSC 52 asks the terminal to copy.
+        let mut out = std::io::stdout();
+        let _ = write!(
+            out,
+            "\x1b]52;c;{}\x07",
+            crate::jira::client::base64(text.as_bytes())
+        );
+        let _ = out.flush();
     }
+}
+
+/// Runs $VISUAL/$EDITOR (default vi) on `text` and returns the result.
+pub fn run_editor(text: &str) -> Result<String> {
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .or_else(|| std::env::var("EDITOR").ok())
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| "vi".into());
+    let path = std::env::temp_dir().join(format!("rjira-{}.md", std::process::id()));
+    std::fs::write(&path, text)?;
+    // Through sh so EDITOR may carry arguments, e.g. "code --wait".
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(&path)
+        .status()
+        .with_context(|| format!("running {editor}"));
+    let out = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    if !status?.success() {
+        bail!("{editor} exited with an error; nothing saved");
+    }
+    Ok(out?)
 }
 
 pub fn run(app: App, backend: Arc<dyn Backend>) -> Result<()> {
@@ -217,8 +407,25 @@ fn event_loop(
             });
         }
         for effect in app.take_effects() {
-            if let Some(err) = apply_effect(effect) {
-                app.toast_err(err);
+            match effect {
+                Effect::Open(url) => {
+                    if let Err(err) = open::that(&url) {
+                        app.toast_err(format!("cannot open browser: {err}"));
+                    }
+                }
+                Effect::Copy(text) => copy(&text),
+                Effect::Editor { purpose, text } => {
+                    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+                    ratatui::restore();
+                    let edited = run_editor(&text);
+                    *terminal = ratatui::try_init()?;
+                    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+                    terminal.clear()?;
+                    match edited {
+                        Ok(t) => app.edited(purpose, &text, t),
+                        Err(err) => app.toast_err(format!("{err:#}")),
+                    }
+                }
             }
         }
         terminal.draw(|f| app.render(f))?;

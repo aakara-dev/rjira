@@ -6,10 +6,10 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 
-use super::{App, Effect, Job};
+use super::{App, EditFor, Effect, Job};
 use crate::backend::Backend;
 use crate::config::Config;
-use crate::jira::{Issue, SearchPage, Transition, User};
+use crate::jira::{Issue, IssueTypeInfo, LinkType, SearchPage, Sprint, Transition, User};
 
 fn issue(key: &str, summary: &str, status: &str) -> Issue {
     serde_json::from_value(json!({"key": key, "fields": {
@@ -114,6 +114,82 @@ impl Backend for Fake {
             ..Default::default()
         }])
     }
+    fn edit(&self, key: &str, fields: serde_json::Value) -> Result<()> {
+        self.log(format!("edit {key} {fields}"));
+        Ok(())
+    }
+    fn set_description(&self, key: &str, text: &str) -> Result<()> {
+        self.log(format!("describe {key} {text}"));
+        Ok(())
+    }
+    fn create(
+        &self,
+        project: &str,
+        kind: &str,
+        summary: &str,
+        description: &str,
+    ) -> Result<String> {
+        self.log(format!("create {project} {kind} {summary} | {description}"));
+        Ok("DATA-99".into())
+    }
+    fn issue_types(&self, project: &str) -> Result<Vec<IssueTypeInfo>> {
+        self.log(format!("types {project}"));
+        Ok(["Bug", "Task", "Sub-task"]
+            .iter()
+            .map(|n| IssueTypeInfo {
+                name: (*n).into(),
+                subtask: *n == "Sub-task",
+            })
+            .collect())
+    }
+    fn worklog(&self, key: &str, spent: &str, comment: &str) -> Result<()> {
+        self.log(format!("worklog {key} {spent} | {comment}"));
+        Ok(())
+    }
+    fn watch(&self, key: &str, account: &str, watch: bool) -> Result<()> {
+        self.log(format!("watch {key} {account} {watch}"));
+        Ok(())
+    }
+    fn link_types(&self) -> Result<Vec<LinkType>> {
+        Ok(vec![LinkType {
+            name: "Blocks".into(),
+            inward: "is blocked by".into(),
+            outward: "blocks".into(),
+        }])
+    }
+    fn link(&self, inward: &str, outward: &str, type_name: &str) -> Result<()> {
+        self.log(format!("link in={inward} out={outward} {type_name}"));
+        Ok(())
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.log(format!("delete {key}"));
+        Ok(())
+    }
+    fn sprints(&self, board: u64, states: &str) -> Result<Vec<Sprint>> {
+        self.log(format!("sprints {board} {states}"));
+        Ok(vec![Sprint {
+            id: 7,
+            name: "Sprint 7".into(),
+            state: "active".into(),
+        }])
+    }
+    fn move_to_sprint(&self, sprint: u64, keys: &[String]) -> Result<()> {
+        self.log(format!("sprint {sprint} {}", keys.join(",")));
+        Ok(())
+    }
+    fn move_to_backlog(&self, keys: &[String]) -> Result<()> {
+        self.log(format!("backlog {}", keys.join(",")));
+        Ok(())
+    }
+    fn rank(&self, keys: &[String], before: Option<&str>, after: Option<&str>) -> Result<()> {
+        self.log(format!(
+            "rank {} before={} after={}",
+            keys.join(","),
+            before.unwrap_or("-"),
+            after.unwrap_or("-")
+        ));
+        Ok(())
+    }
 }
 
 struct H {
@@ -125,7 +201,7 @@ struct H {
 impl H {
     fn new(fake: Fake) -> Self {
         let cfg: Config = serde_yaml_ng::from_str(
-            "server: https://ex.atlassian.net\nlogin: me@x.com\ninstallation: Cloud\nprojects:\n  data: {project: {key: DATA}}\n  ops: {project: {key: OPS}}\n",
+            "server: https://ex.atlassian.net\nlogin: me@x.com\ninstallation: Cloud\nprojects:\n  data: {project: {key: DATA}, board: {id: 5}}\n  ops: {project: {key: OPS}}\n",
         )
         .unwrap();
         let mut h = H {
@@ -195,7 +271,7 @@ fn starts_on_my_issues_and_names_write_actions() {
     assert!(s.contains("Assigned to me (3)"), "{s}");
     assert!(s.contains("DATA-1") && s.contains("Summary 1") && s.contains("Ada Lovelace"));
     assert!(
-        s.contains("t status · c comment · a assign · o browser"),
+        s.contains("t status · c comment · e edit · a assign"),
         "{s}"
     );
     assert!(h.fake.calls()[0].starts_with("search assignee = currentUser()"));
@@ -410,4 +486,230 @@ fn myself_job_is_queued_first() {
     assert!(jobs.contains(&Job::Issue {
         key: "DATA-7".into()
     }));
+}
+
+fn has(h: &H, call: &str) -> bool {
+    h.fake.calls().iter().any(|c| c == call)
+}
+
+#[test]
+fn edit_summary_labels_and_priority() {
+    let mut h = H::new(Fake::new(1));
+    h.key(KeyCode::Char('e'));
+    h.typ("summ");
+    h.key(KeyCode::Enter);
+    assert!(h.screen().contains("summary of DATA-1"));
+    for _ in 0.."Summary 1".len() {
+        h.key(KeyCode::Backspace);
+    }
+    h.typ("Load orders");
+    h.key(KeyCode::Enter);
+    assert!(
+        has(&h, r#"edit DATA-1 {"summary":"Load orders"}"#),
+        "{:?}",
+        h.fake.calls()
+    );
+
+    h.key(KeyCode::Char('e'));
+    h.typ("lab");
+    h.key(KeyCode::Enter);
+    h.typ("etl, nightly");
+    h.key(KeyCode::Enter);
+    assert!(
+        has(&h, r#"edit DATA-1 {"labels":["etl","nightly"]}"#),
+        "{:?}",
+        h.fake.calls()
+    );
+
+    h.key(KeyCode::Char('e'));
+    h.typ("prio");
+    h.key(KeyCode::Enter);
+    h.typ("high");
+    h.key(KeyCode::Enter);
+    assert!(
+        has(&h, r#"edit DATA-1 {"priority":{"name":"Highest"}}"#)
+            || has(&h, r#"edit DATA-1 {"priority":{"name":"High"}}"#)
+    );
+}
+
+#[test]
+fn description_goes_through_the_editor() {
+    let mut h = H::new(Fake::new(1));
+    h.key(KeyCode::Char('E'));
+    // From a list the description is fetched first.
+    assert!(has(&h, "issue DATA-1"));
+    let Some(Effect::Editor { purpose, text }) = h.effects.pop() else {
+        panic!("{:?}", h.effects)
+    };
+    assert_eq!(
+        purpose,
+        EditFor::Description {
+            key: "DATA-1".into()
+        }
+    );
+    assert_eq!(text, "Load orders into the lake.");
+    h.app.edited(purpose.clone(), &text, text.clone());
+    h.pump();
+    assert!(h.screen().contains("no changes"));
+    h.app.edited(purpose, &text, "New text\n".into());
+    h.pump();
+    assert!(has(&h, "describe DATA-1 New text"));
+}
+
+#[test]
+fn worklog_requires_a_duration() {
+    let mut h = H::new(Fake::new(1));
+    h.key(KeyCode::Char('w'));
+    h.typ("reviewed");
+    h.key(KeyCode::Enter);
+    assert!(
+        h.screen().contains("start with a duration"),
+        "the prompt stays open"
+    );
+    assert!(h.app.popup.is_some());
+    for _ in 0.."reviewed".len() {
+        h.key(KeyCode::Backspace);
+    }
+    h.typ("1h 30m reviewed PR");
+    h.key(KeyCode::Enter);
+    assert!(
+        has(&h, "worklog DATA-1 1h 30m | reviewed PR"),
+        "{:?}",
+        h.fake.calls()
+    );
+}
+
+#[test]
+fn watch_link_and_branch() {
+    let mut h = H::new(Fake::new(2));
+    h.key(KeyCode::Char('W'));
+    assert!(has(&h, "watch DATA-1 acc-me true"));
+
+    h.key(KeyCode::Char('L'));
+    assert!(h.screen().contains("is blocked by"));
+    h.key(KeyCode::Enter); // "blocks"
+    h.typ("2");
+    h.key(KeyCode::Enter);
+    // "DATA-1 blocks DATA-2": DATA-1 is the outward issue.
+    assert!(
+        has(&h, "link in=DATA-2 out=DATA-1 Blocks"),
+        "{:?}",
+        h.fake.calls()
+    );
+
+    h.key(KeyCode::Char('b'));
+    assert_eq!(
+        h.effects.last(),
+        Some(&Effect::Copy("feat/DATA-1-summary-1".into()))
+    );
+}
+
+#[test]
+fn delete_asks_first() {
+    let mut h = H::new(Fake::new(2));
+    h.key(KeyCode::Char('D'));
+    assert!(h.screen().contains("Delete DATA-1?"));
+    h.key(KeyCode::Char('n'));
+    assert!(!has(&h, "delete DATA-1"));
+    h.key(KeyCode::Char('D'));
+    h.key(KeyCode::Char('y'));
+    assert!(has(&h, "delete DATA-1"));
+    let s = h.screen();
+    assert!(
+        s.contains("deleted DATA-1") && !s.contains("Summary 1 "),
+        "{s}"
+    );
+}
+
+#[test]
+fn marks_apply_actions_to_all_marked_issues() {
+    let mut h = H::new(Fake::new(3));
+    h.key(KeyCode::Char('v'));
+    h.key(KeyCode::Char('v'));
+    assert!(h.screen().contains("2 marked"));
+    h.key(KeyCode::Char('m'));
+    assert!(has(&h, "sprints 5 active,future"));
+    h.key(KeyCode::Enter);
+    assert!(has(&h, "sprint 7 DATA-1,DATA-2"), "{:?}", h.fake.calls());
+    assert_eq!(h.app.marked(), 0, "marks clear after an action");
+
+    h.key(KeyCode::Char('V'));
+    h.key(KeyCode::Char('t'));
+    h.typ("start");
+    h.key(KeyCode::Enter);
+    let calls = h.fake.calls();
+    for k in ["DATA-1", "DATA-2", "DATA-3"] {
+        assert!(calls.contains(&format!("transition {k} 11")), "{calls:?}");
+    }
+    assert!(h.screen().contains("3 issues → Start work"));
+
+    h.key(KeyCode::Char('V'));
+    h.key(KeyCode::Char('B'));
+    assert!(has(&h, "backlog DATA-1,DATA-2,DATA-3"));
+}
+
+#[test]
+fn rank_swaps_rows_and_calls_agile_rank() {
+    let mut h = H::new(Fake::new(3));
+    h.key(KeyCode::Char('J'));
+    assert!(has(&h, "rank DATA-1 before=- after=DATA-2"));
+    // The refresh keeps the server's order; rank the last row up.
+    h.key(KeyCode::Char('G'));
+    h.key(KeyCode::Char('K'));
+    assert!(
+        has(&h, "rank DATA-3 before=DATA-2 after=-"),
+        "{:?}",
+        h.fake.calls()
+    );
+    h.key(KeyCode::Char('/'));
+    h.typ("3");
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Char('K'));
+    assert!(h.screen().contains("clear the filter to rank"));
+}
+
+#[test]
+fn sprint_move_without_board_explains_config() {
+    let mut h = H::new(Fake::new(1));
+    h.key(KeyCode::Char(':'));
+    h.typ("project ops");
+    h.key(KeyCode::Enter);
+    h.app.handle(super::Msg::Searched {
+        list: 0,
+        append: false,
+        page: Ok(SearchPage::default()),
+    });
+    // OPS has no board; use the detail of a known key to have a selection.
+    h.key(KeyCode::Char(':'));
+    h.typ("OPS-1");
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Char('m'));
+    assert!(h.screen().contains("no board for OPS"), "{}", h.screen());
+}
+
+#[test]
+fn create_issue_form() {
+    let mut h = H::new(Fake::new(1));
+    h.key(KeyCode::Char('n'));
+    assert!(has(&h, "types DATA"));
+    let s = h.screen();
+    assert!(
+        s.contains("new issue in DATA") && s.contains("‹ Task ›"),
+        "{s}"
+    );
+    h.ctrl('s');
+    assert!(h.screen().contains("a summary is required"));
+    h.typ("Nightly load");
+    h.key(KeyCode::Tab); // description
+    h.typ("details");
+    h.key(KeyCode::BackTab);
+    h.key(KeyCode::BackTab); // type
+    h.key(KeyCode::Left);
+    h.ctrl('s');
+    assert!(
+        has(&h, "create DATA Bug Nightly load | details"),
+        "{:?}",
+        h.fake.calls()
+    );
+    assert!(has(&h, "issue DATA-99"), "the new issue opens");
 }

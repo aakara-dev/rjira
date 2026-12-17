@@ -7,13 +7,15 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::adf;
-use super::types::{Issue, SearchPage, ServerInfo, Transition, User};
+use super::types::{
+    Board, Issue, IssueTypeInfo, LinkType, Project, SearchPage, ServerInfo, Sprint, Transition,
+    User, Version,
+};
 
 /// Fields requested for lists and issue views. Asking for *all would also
 /// return every custom field, which is most of the payload on large sites.
-const FIELDS: &str =
-    "summary,status,issuetype,priority,assignee,reporter,labels,components,parent,created,updated";
-const DETAIL_FIELDS: &str = "summary,status,issuetype,priority,assignee,reporter,labels,components,parent,created,updated,description,comment";
+const FIELDS: &str = "summary,status,issuetype,priority,assignee,reporter,labels,components,parent,created,updated,watches";
+const DETAIL_FIELDS: &str = "summary,status,issuetype,priority,assignee,reporter,labels,components,parent,created,updated,watches,description,comment,issuelinks,subtasks";
 
 const MAX_ATTEMPTS: u32 = 3;
 const MAX_DELAY: Duration = Duration::from_secs(10);
@@ -50,6 +52,7 @@ enum Method {
     Get,
     Post,
     Put,
+    Delete,
 }
 
 impl Client {
@@ -81,13 +84,22 @@ impl Client {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<String> {
-        let url = format!("{}/rest/api/3{path}", self.base);
+        // Paths under /rest/ (the agile API) are used as given; others are
+        // platform REST v3.
+        let url = if path.starts_with("/rest/") {
+            format!("{}{path}", self.base)
+        } else {
+            format!("{}/rest/api/3{path}", self.base)
+        };
         for attempt in 1.. {
             let res = match method {
-                Method::Get => {
-                    let mut r = self
-                        .agent
-                        .get(&url)
+                Method::Get | Method::Delete => {
+                    let r = if matches!(method, Method::Get) {
+                        self.agent.get(&url)
+                    } else {
+                        self.agent.delete(&url)
+                    };
+                    let mut r = r
                         .header("Authorization", &self.auth)
                         .header("Accept", "application/json");
                     for (k, v) in query {
@@ -112,7 +124,7 @@ impl Client {
             };
             let mut res = res.map_err(|e| anyhow!("cannot reach {}: {e}", self.base))?;
             let status = res.status().as_u16();
-            // Only GETs are retried: repeating a POST/PUT could add a comment twice.
+            // Only GETs are retried: repeating a write could add a comment twice.
             if matches!(method, Method::Get)
                 && attempt < MAX_ATTEMPTS
                 && matches!(status, 429 | 502 | 503 | 504)
@@ -268,6 +280,190 @@ impl Client {
             })
             .collect())
     }
+
+    /// Sets fields, e.g. `{"summary": "x"}` or `{"labels": ["a"]}`.
+    pub fn edit(&self, key: &str, fields: Value) -> Result<()> {
+        let body = json!({ "fields": fields });
+        self.send(Method::Put, &format!("/issue/{key}"), &[], Some(&body))?;
+        Ok(())
+    }
+
+    pub fn set_description(&self, key: &str, text: &str) -> Result<()> {
+        self.edit(key, json!({ "description": adf::from_text(text) }))
+    }
+
+    /// Creates an issue and returns its key.
+    pub fn create(
+        &self,
+        project: &str,
+        issue_type: &str,
+        summary: &str,
+        description: &str,
+        parent: Option<&str>,
+    ) -> Result<String> {
+        let mut fields = json!({
+            "project": {"key": project},
+            "issuetype": {"name": issue_type},
+            "summary": summary,
+        });
+        if !description.trim().is_empty() {
+            fields["description"] = adf::from_text(description);
+        }
+        if let Some(p) = parent.filter(|p| !p.is_empty()) {
+            fields["parent"] = json!({ "key": p });
+        }
+        let text = self.send(
+            Method::Post,
+            "/issue",
+            &[],
+            Some(&json!({ "fields": fields })),
+        )?;
+        let v: Value = serde_json::from_str(&text)?;
+        v["key"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("Jira did not return the new issue key"))
+    }
+
+    /// Issue types available in a project.
+    pub fn issue_types(&self, project: &str) -> Result<Vec<IssueTypeInfo>> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct P {
+            issue_types: Vec<IssueTypeInfo>,
+        }
+        Ok(self
+            .get::<P>(&format!("/project/{project}"), &[])?
+            .issue_types)
+    }
+
+    /// Logs time like "1h 30m" with an optional comment.
+    pub fn worklog(&self, key: &str, time_spent: &str, comment: &str) -> Result<()> {
+        let mut body = json!({ "timeSpent": time_spent });
+        if !comment.trim().is_empty() {
+            body["comment"] = adf::from_text(comment);
+        }
+        self.send(
+            Method::Post,
+            &format!("/issue/{key}/worklog"),
+            &[],
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    pub fn watch(&self, key: &str, account_id: &str, watch: bool) -> Result<()> {
+        let path = format!("/issue/{key}/watchers");
+        if watch {
+            // Cloud takes the account id as a bare JSON string.
+            self.send(Method::Post, &path, &[], Some(&json!(account_id)))?;
+        } else {
+            self.send(Method::Delete, &path, &[("accountId", account_id)], None)?;
+        }
+        Ok(())
+    }
+
+    pub fn link_types(&self) -> Result<Vec<LinkType>> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct R {
+            issue_link_types: Vec<LinkType>,
+        }
+        Ok(self.get::<R>("/issueLinkType", &[])?.issue_link_types)
+    }
+
+    /// Jira reads a link as "<outward_key> <type.outward> <inward_key>",
+    /// e.g. "A-1 blocks A-2" is outward A-1, inward A-2.
+    pub fn link(&self, inward_key: &str, outward_key: &str, type_name: &str) -> Result<()> {
+        let body = json!({
+            "type": {"name": type_name},
+            "inwardIssue": {"key": inward_key},
+            "outwardIssue": {"key": outward_key},
+        });
+        self.send(Method::Post, "/issueLink", &[], Some(&body))?;
+        Ok(())
+    }
+
+    pub fn unlink(&self, link_id: &str) -> Result<()> {
+        self.send(Method::Delete, &format!("/issueLink/{link_id}"), &[], None)?;
+        Ok(())
+    }
+
+    pub fn delete(&self, key: &str) -> Result<()> {
+        self.send(Method::Delete, &format!("/issue/{key}"), &[], None)?;
+        Ok(())
+    }
+
+    /// Sprints of a board in the given comma-separated states.
+    pub fn sprints(&self, board_id: u64, states: &str) -> Result<Vec<Sprint>> {
+        #[derive(serde::Deserialize)]
+        struct R {
+            values: Vec<Sprint>,
+        }
+        let path = format!("/rest/agile/1.0/board/{board_id}/sprint");
+        Ok(self
+            .get::<R>(&path, &[("state", states), ("maxResults", "50")])?
+            .values)
+    }
+
+    pub fn move_to_sprint(&self, sprint_id: u64, keys: &[String]) -> Result<()> {
+        let path = format!("/rest/agile/1.0/sprint/{sprint_id}/issue");
+        self.send(Method::Post, &path, &[], Some(&json!({ "issues": keys })))?;
+        Ok(())
+    }
+
+    pub fn move_to_backlog(&self, keys: &[String]) -> Result<()> {
+        let body = json!({ "issues": keys });
+        self.send(
+            Method::Post,
+            "/rest/agile/1.0/backlog/issue",
+            &[],
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    /// Projects visible to you (first 100).
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        #[derive(serde::Deserialize)]
+        struct R {
+            values: Vec<Project>,
+        }
+        Ok(self
+            .get::<R>(
+                "/project/search",
+                &[("maxResults", "100"), ("orderBy", "key")],
+            )?
+            .values)
+    }
+
+    /// Agile boards of a project.
+    pub fn boards(&self, project: &str) -> Result<Vec<Board>> {
+        #[derive(serde::Deserialize)]
+        struct R {
+            values: Vec<Board>,
+        }
+        let q = [("projectKeyOrId", project), ("maxResults", "50")];
+        Ok(self.get::<R>("/rest/agile/1.0/board", &q)?.values)
+    }
+
+    /// Fix versions (releases) of a project.
+    pub fn versions(&self, project: &str) -> Result<Vec<Version>> {
+        self.get(&format!("/project/{project}/versions"), &[])
+    }
+
+    /// Ranks issues before or after another issue (agile API).
+    pub fn rank(&self, keys: &[String], before: Option<&str>, after: Option<&str>) -> Result<()> {
+        let mut body = json!({ "issues": keys });
+        if let Some(b) = before {
+            body["rankBeforeIssue"] = json!(b);
+        }
+        if let Some(a) = after {
+            body["rankAfterIssue"] = json!(a);
+        }
+        self.send(Method::Put, "/rest/agile/1.0/issue/rank", &[], Some(&body))?;
+        Ok(())
+    }
 }
 
 /// Joins Jira's errorMessages and field errors; falls back to the raw body.
@@ -406,6 +602,102 @@ mod tests {
         );
         assert_eq!(json_of(&reqs[0].body), json!({"accountId": "acc-1"}));
         assert_eq!(json_of(&reqs[1].body), json!({"accountId": null}));
+    }
+
+    #[test]
+    fn watch_posts_a_bare_account_id_and_unwatch_deletes() {
+        let srv = TestServer::start(vec![Reply::json(204, ""), Reply::json(204, "")]);
+        let c = client(&srv);
+        c.watch("A-1", "acc-1", true).unwrap();
+        c.watch("A-1", "acc-1", false).unwrap();
+        let reqs = srv.requests();
+        assert!(
+            reqs[0]
+                .line
+                .starts_with("POST /rest/api/3/issue/A-1/watchers ")
+        );
+        assert_eq!(json_of(&reqs[0].body), json!("acc-1"));
+        assert!(
+            reqs[1]
+                .line
+                .starts_with("DELETE /rest/api/3/issue/A-1/watchers?accountId=acc-1 "),
+            "{}",
+            reqs[1].line
+        );
+    }
+
+    #[test]
+    fn link_and_delete_bodies() {
+        let srv = TestServer::start(vec![Reply::json(201, ""), Reply::json(204, "")]);
+        let c = client(&srv);
+        c.link("A-2", "A-1", "Blocks").unwrap();
+        c.delete("A-3").unwrap();
+        let reqs = srv.requests();
+        assert!(reqs[0].line.starts_with("POST /rest/api/3/issueLink "));
+        assert_eq!(
+            json_of(&reqs[0].body),
+            json!({"type": {"name": "Blocks"}, "inwardIssue": {"key": "A-2"}, "outwardIssue": {"key": "A-1"}})
+        );
+        assert!(reqs[1].line.starts_with("DELETE /rest/api/3/issue/A-3 "));
+    }
+
+    #[test]
+    fn agile_calls_use_the_agile_base() {
+        let sprints = r#"{"values":[{"id":7,"name":"Sprint 7","state":"active"}]}"#;
+        let srv = TestServer::start(vec![
+            Reply::json(200, sprints),
+            Reply::json(204, ""),
+            Reply::json(204, ""),
+            Reply::json(204, ""),
+        ]);
+        let c = client(&srv);
+        let s = c.sprints(5, "active,future").unwrap();
+        assert_eq!(s[0].name, "Sprint 7");
+        let keys = vec!["A-1".to_owned(), "A-2".to_owned()];
+        c.move_to_sprint(7, &keys).unwrap();
+        c.move_to_backlog(&keys).unwrap();
+        c.rank(&keys[..1], Some("A-9"), None).unwrap();
+        let reqs = srv.requests();
+        assert!(
+            reqs[0]
+                .line
+                .starts_with("GET /rest/agile/1.0/board/5/sprint?state=active%2Cfuture"),
+            "{}",
+            reqs[0].line
+        );
+        assert!(
+            reqs[1]
+                .line
+                .starts_with("POST /rest/agile/1.0/sprint/7/issue ")
+        );
+        assert_eq!(json_of(&reqs[1].body), json!({"issues": ["A-1", "A-2"]}));
+        assert!(
+            reqs[2]
+                .line
+                .starts_with("POST /rest/agile/1.0/backlog/issue ")
+        );
+        assert!(reqs[3].line.starts_with("PUT /rest/agile/1.0/issue/rank "));
+        assert_eq!(
+            json_of(&reqs[3].body),
+            json!({"issues": ["A-1"], "rankBeforeIssue": "A-9"})
+        );
+    }
+
+    #[test]
+    fn create_returns_the_new_key_and_worklog_sends_time_spent() {
+        let srv = TestServer::start(vec![
+            Reply::json(201, r#"{"id":"1","key":"A-9"}"#),
+            Reply::json(201, "{}"),
+        ]);
+        let c = client(&srv);
+        assert_eq!(c.create("A", "Task", "Do it", "", None).unwrap(), "A-9");
+        c.worklog("A-9", "1h 30m", "").unwrap();
+        let reqs = srv.requests();
+        assert_eq!(
+            json_of(&reqs[0].body),
+            json!({"fields": {"project": {"key": "A"}, "issuetype": {"name": "Task"}, "summary": "Do it"}})
+        );
+        assert_eq!(json_of(&reqs[1].body), json!({"timeSpent": "1h 30m"}));
     }
 
     #[test]

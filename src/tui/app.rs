@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::json;
 
-use super::{Effect, Job, Msg};
+use super::{EditFor, Effect, Job, Msg};
 use crate::config::Config;
 use crate::jira::jql::{self, ListSpec};
 use crate::jira::{Issue, User};
@@ -18,6 +20,8 @@ pub struct ListView {
     pub error: Option<String>,
     pub filter: String,
     pub filtering: bool,
+    /// Keys marked with v/V for bulk actions.
+    pub marked: BTreeSet<String>,
 }
 
 impl ListView {
@@ -64,12 +68,26 @@ pub struct PickItem {
     pub value: String,
 }
 
+impl PickItem {
+    fn new(label: impl Into<String>, detail: impl Into<String>, value: impl Into<String>) -> Self {
+        PickItem {
+            label: label.into(),
+            detail: detail.into(),
+            value: value.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PickKind {
-    Transition { key: String },
-    Assign { key: String },
+    Transition { keys: Vec<String> },
+    Assign { keys: Vec<String> },
     User,
     Project,
+    EditField { key: String },
+    Priority { key: String },
+    LinkType { key: String },
+    Sprint { keys: Vec<String> },
 }
 
 /// Where a picker gets items as you type; None filters `items` locally.
@@ -93,6 +111,30 @@ pub struct Picker {
 }
 
 impl Picker {
+    fn new(title: impl Into<String>, kind: PickKind) -> Self {
+        Picker {
+            title: title.into(),
+            kind,
+            items: Vec::new(),
+            fixed: Vec::new(),
+            remote: None,
+            query: String::new(),
+            cursor: 0,
+            loading: false,
+            seq: 0,
+        }
+    }
+
+    fn with_items(mut self, items: Vec<PickItem>) -> Self {
+        self.items = items;
+        self
+    }
+
+    fn loading(mut self) -> Self {
+        self.loading = true;
+        self
+    }
+
     pub fn shown(&self) -> Vec<&PickItem> {
         let q = self.query.to_lowercase();
         let local = |it: &&PickItem| {
@@ -118,6 +160,39 @@ pub struct Search {
     pub loading: bool,
 }
 
+/// What a one-line input popup is for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputFor {
+    Summary {
+        key: String,
+    },
+    Labels {
+        key: String,
+    },
+    Worklog {
+        key: String,
+    },
+    /// `outward`: the current issue is the outward side ("KEY blocks OTHER").
+    LinkTarget {
+        key: String,
+        type_name: String,
+        outward: bool,
+        verb: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CreateForm {
+    pub project: String,
+    pub types: Vec<String>,
+    pub kind: usize,
+    pub summary: String,
+    pub description: String,
+    /// 0 type, 1 summary, 2 description.
+    pub focus: u8,
+    pub loading: bool,
+}
+
 pub enum Popup {
     Cmdline(String),
     Picker(Picker),
@@ -127,6 +202,16 @@ pub enum Popup {
         armed: bool,
     },
     Search(Search),
+    Input {
+        title: String,
+        text: String,
+        purpose: InputFor,
+    },
+    Confirm {
+        text: String,
+        job: Job,
+    },
+    Create(CreateForm),
     Help,
     Leader,
 }
@@ -149,10 +234,14 @@ pub const LEADER: &[(char, &str, &str)] = &[
     ('w', "watching", "watching"),
     ('b', "open bugs", "bugs"),
     ('u', "updated today", "updated"),
+    ('n', "new issue", "new"),
     ('p', "switch project", "project"),
     ('?', "help", "help"),
     ('q', "quit", "q"),
 ];
+
+/// Jira's default priority scheme, as jt offered it.
+const PRIORITIES: &[&str] = &["Highest", "High", "Medium", "Low", "Lowest"];
 
 pub struct App {
     pub cfg: Config,
@@ -166,12 +255,96 @@ pub struct App {
     effects: Vec<Effect>,
     next_id: u64,
     pending_g: bool,
+    /// The create form while $EDITOR or the request is running, so a failure
+    /// or the editor's return can bring it back intact.
+    stashed_create: Option<CreateForm>,
     /// Body rows from the last render, for page moves.
     pub(super) page_rows: usize,
 }
 
 fn ctrl(k: &KeyEvent, c: char) -> bool {
     k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char(c)
+}
+
+fn plain_char(k: &KeyEvent) -> Option<char> {
+    match k.code {
+        KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => Some(c),
+        _ => None,
+    }
+}
+
+/// Splits "1h 30m fixed it" into ("1h 30m", "fixed it"); jt's rule: the
+/// input must start with one or more durations like 2h, 1.5d or 45m.
+pub fn parse_worklog(input: &str) -> Result<(String, String), String> {
+    let s = input.trim();
+    let b = s.as_bytes();
+    let (mut i, mut end) = (0, 0);
+    loop {
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'.' && i > start {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i == start || i >= b.len() || !matches!(b[i], b'w' | b'd' | b'h' | b'm') {
+            break;
+        }
+        i += 1;
+        if i < b.len() && b[i].is_ascii_alphanumeric() && !b[i].is_ascii_digit() {
+            break; // "2hours": not a duration token
+        }
+        end = i;
+        while i < b.len() && b[i] == b' ' {
+            i += 1;
+        }
+    }
+    if end == 0 {
+        return Err("start with a duration like 2h, 1h 30m or 1d".into());
+    }
+    Ok((s[..end].trim().to_owned(), s[end..].trim().to_owned()))
+}
+
+/// jt's branch naming: feat/KEY-slug, or fix/ for bugs.
+pub fn branch_name(key: &str, summary: &str, kind: &str) -> String {
+    const MAX: usize = 40;
+    let prefix = if kind.eq_ignore_ascii_case("bug") {
+        "fix"
+    } else {
+        "feat"
+    };
+    let mut slug = String::new();
+    for c in summary.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let mut slug = slug.trim_matches('-').to_owned();
+    if slug.len() > MAX {
+        slug.truncate(MAX);
+        if let Some(i) = slug.rfind('-').filter(|&i| i > MAX / 2) {
+            slug.truncate(i);
+        }
+        slug = slug.trim_matches('-').to_owned();
+    }
+    let mut name = format!("{prefix}/{}", key.to_uppercase());
+    if !slug.is_empty() {
+        name.push('-');
+        name.push_str(&slug);
+    }
+    name
+}
+
+fn keys_label(keys: &[String]) -> String {
+    match keys {
+        [one] => one.clone(),
+        _ => format!("{} issues", keys.len()),
+    }
 }
 
 impl App {
@@ -188,6 +361,7 @@ impl App {
             effects: Vec::new(),
             next_id: 0,
             pending_g: false,
+            stashed_create: None,
             page_rows: 20,
         };
         let start = start
@@ -264,6 +438,7 @@ impl App {
             error: None,
             filter: String::new(),
             filtering: false,
+            marked: BTreeSet::new(),
         }
     }
 
@@ -306,6 +481,14 @@ impl App {
         self.jobs.extend(jobs);
     }
 
+    /// Number of marked issues in the current list.
+    pub fn marked(&self) -> usize {
+        match self.stack.last() {
+            Some(View::List(l)) => l.marked.len(),
+            _ => 0,
+        }
+    }
+
     pub fn selected(&self) -> Option<Issue> {
         match self.stack.last()? {
             View::List(l) => l.selected().cloned(),
@@ -313,6 +496,27 @@ impl App {
                 key: d.key.clone(),
                 ..Default::default()
             })),
+        }
+    }
+
+    /// Marked issues in list order, else the selected one.
+    fn targets(&self) -> Vec<String> {
+        if let Some(View::List(l)) = self.stack.last()
+            && !l.marked.is_empty()
+        {
+            return l
+                .issues
+                .iter()
+                .filter(|i| l.marked.contains(&i.key))
+                .map(|i| i.key.clone())
+                .collect();
+        }
+        self.selected().map(|i| vec![i.key]).unwrap_or_default()
+    }
+
+    fn clear_marks(&mut self) {
+        if let Some(View::List(l)) = self.stack.last_mut() {
+            l.marked.clear();
         }
     }
 
@@ -343,10 +547,13 @@ impl App {
                             } else {
                                 let keep = l.selected().map(|i| i.key.clone());
                                 l.issues = p.issues;
+                                let keys: BTreeSet<&str> =
+                                    l.issues.iter().map(|i| i.key.as_str()).collect();
+                                l.marked.retain(|k| keys.contains(k.as_str()));
                                 let vis = l.visible();
                                 l.cursor = keep
                                     .and_then(|k| vis.iter().position(|&i| l.issues[i].key == k))
-                                    .unwrap_or(0)
+                                    .unwrap_or(l.cursor)
                                     .min(vis.len().saturating_sub(1));
                             }
                             l.error = None;
@@ -391,7 +598,7 @@ impl App {
                 let Some(Popup::Picker(p)) = &mut self.popup else {
                     return;
                 };
-                if p.kind != (PickKind::Transition { key }) {
+                if !matches!(&p.kind, PickKind::Transition { keys } if keys.first() == Some(&key)) {
                     return;
                 }
                 match list {
@@ -399,10 +606,9 @@ impl App {
                         p.loading = false;
                         p.items = ts
                             .into_iter()
-                            .map(|t| PickItem {
-                                detail: t.to.map(|s| format!("→ {}", s.name)).unwrap_or_default(),
-                                label: t.name,
-                                value: t.id,
+                            .map(|t| {
+                                let to = t.to.map(|s| format!("→ {}", s.name)).unwrap_or_default();
+                                PickItem::new(t.name, to, t.id)
                             })
                             .collect();
                     }
@@ -424,10 +630,12 @@ impl App {
                     Ok(us) => {
                         p.items = us
                             .into_iter()
-                            .map(|u| PickItem {
-                                detail: u.email_address.clone().unwrap_or_default(),
-                                label: u.display_name,
-                                value: u.account_id,
+                            .map(|u| {
+                                PickItem::new(
+                                    u.display_name,
+                                    u.email_address.unwrap_or_default(),
+                                    u.account_id,
+                                )
                             })
                             .collect();
                         p.cursor = 0;
@@ -451,14 +659,153 @@ impl App {
                     Err(e) => self.toast_err(e),
                 }
             }
-            Msg::Done { text, changed } => match text {
+            Msg::EditText { key, text } => match text {
+                Ok(text) => self.effects.push(Effect::Editor {
+                    purpose: EditFor::Description { key },
+                    text,
+                }),
+                Err(e) => self.toast_err(e),
+            },
+            Msg::IssueTypes(r) => {
+                let Some(Popup::Create(f)) = &mut self.popup else {
+                    return;
+                };
+                match r {
+                    Ok(types) => {
+                        // Sub-tasks need a parent, which this form does not ask for.
+                        f.types = types
+                            .into_iter()
+                            .filter(|t| !t.subtask)
+                            .map(|t| t.name)
+                            .collect();
+                        f.kind = f.types.iter().position(|t| t == "Task").unwrap_or(0);
+                        f.loading = false;
+                    }
+                    Err(e) => {
+                        self.popup = None;
+                        self.toast_err(format!("cannot load issue types: {e}"));
+                    }
+                }
+            }
+            Msg::Created(r) => match r {
+                Ok(key) => {
+                    self.stashed_create = None;
+                    self.toast(format!("created {key}"));
+                    self.refresh();
+                    self.push_detail(key);
+                }
+                Err(e) => {
+                    // Bring the form back so nothing typed is lost.
+                    if let Some(f) = self.stashed_create.take() {
+                        self.popup = Some(Popup::Create(f));
+                    }
+                    self.toast_err(e);
+                }
+            },
+            Msg::LinkTypes(r) => {
+                let Some(Popup::Picker(p)) = &mut self.popup else {
+                    return;
+                };
+                if !matches!(p.kind, PickKind::LinkType { .. }) {
+                    return;
+                }
+                match r {
+                    Ok(types) => {
+                        p.loading = false;
+                        p.items = types
+                            .into_iter()
+                            .flat_map(|t| {
+                                let out =
+                                    PickItem::new(&t.outward, &t.name, format!("out|{}", t.name));
+                                // Symmetric types ("relates to") read the same both ways.
+                                let inward = (t.inward != t.outward).then(|| {
+                                    PickItem::new(&t.inward, &t.name, format!("in|{}", t.name))
+                                });
+                                std::iter::once(out).chain(inward)
+                            })
+                            .collect();
+                    }
+                    Err(e) => {
+                        self.popup = None;
+                        self.toast_err(e);
+                    }
+                }
+            }
+            Msg::Sprints(r) => {
+                let Some(Popup::Picker(p)) = &mut self.popup else {
+                    return;
+                };
+                if !matches!(p.kind, PickKind::Sprint { .. }) {
+                    return;
+                }
+                match r {
+                    Ok(sprints) if sprints.is_empty() => {
+                        self.popup = None;
+                        self.toast_err("no active or future sprints on this board");
+                    }
+                    Ok(sprints) => {
+                        p.loading = false;
+                        p.items = sprints
+                            .into_iter()
+                            .map(|s| PickItem::new(s.name, s.state, s.id.to_string()))
+                            .collect();
+                    }
+                    Err(e) => {
+                        self.popup = None;
+                        self.toast_err(e);
+                    }
+                }
+            }
+            Msg::Done(r) => match r {
                 Ok(t) => {
                     self.toast(t);
-                    let _ = changed;
                     self.refresh();
                 }
                 Err(e) => self.toast_err(e),
             },
+            Msg::Deleted(r) => match r {
+                Ok(key) => {
+                    self.stack
+                        .retain(|v| !matches!(v, View::Detail(d) if d.key == key));
+                    for v in &mut self.stack {
+                        if let View::List(l) = v {
+                            l.issues.retain(|i| i.key != key);
+                            l.cursor = l.cursor.min(l.visible().len().saturating_sub(1));
+                        }
+                    }
+                    self.toast(format!("deleted {key}"));
+                }
+                Err(e) => self.toast_err(e),
+            },
+        }
+    }
+
+    /// Text came back from $EDITOR.
+    pub fn edited(&mut self, purpose: EditFor, original: &str, text: String) {
+        match purpose {
+            EditFor::Description { key } => {
+                if text.trim() == original.trim() {
+                    self.toast("no changes");
+                } else {
+                    self.toast(format!("saving {key}…"));
+                    self.jobs.push(Job::SetDescription {
+                        key,
+                        text: text.trim_end().to_owned(),
+                    });
+                }
+            }
+            EditFor::Comment { key } => {
+                self.popup = Some(Popup::Comment {
+                    key,
+                    text: text.trim_end().to_owned(),
+                    armed: false,
+                });
+            }
+            EditFor::CreateDescription => {
+                let mut f = self.stashed_create.take().unwrap_or_default();
+                f.description = text.trim_end().to_owned();
+                self.popup = Some(Popup::Create(f));
+            }
         }
     }
 
@@ -470,6 +817,12 @@ impl App {
             Some(Popup::Comment { text, .. }) => text.push_str(s),
             Some(Popup::Cmdline(line)) => line.push_str(first),
             Some(Popup::Search(se)) => se.input.push_str(first),
+            Some(Popup::Input { text, .. }) => text.push_str(first),
+            Some(Popup::Create(f)) => match f.focus {
+                1 => f.summary.push_str(first),
+                2 => f.description.push_str(s),
+                _ => {}
+            },
             Some(Popup::Picker(p)) => {
                 p.query.push_str(first);
                 self.picker_changed();
@@ -543,12 +896,14 @@ impl App {
                 }
             }
             KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
-                if let Some(View::List(l)) = self.stack.last_mut()
-                    && !l.filter.is_empty()
-                {
-                    l.filter.clear();
-                } else if self.stack.len() > 1 {
-                    self.stack.pop();
+                let depth = self.stack.len();
+                match self.stack.last_mut() {
+                    Some(View::List(l)) if !l.marked.is_empty() => l.marked.clear(),
+                    Some(View::List(l)) if !l.filter.is_empty() => l.filter.clear(),
+                    _ if depth > 1 => {
+                        self.stack.pop();
+                    }
+                    _ => {}
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
@@ -564,6 +919,33 @@ impl App {
                     l.filtering = true;
                 }
             }
+            KeyCode::Char('v') => {
+                if let Some(View::List(l)) = self.stack.last_mut()
+                    && let Some(key) = l.selected().map(|i| i.key.clone())
+                {
+                    if !l.marked.remove(&key) {
+                        l.marked.insert(key);
+                    }
+                    self.move_by(1);
+                }
+            }
+            KeyCode::Char('V') => {
+                if let Some(View::List(l)) = self.stack.last_mut() {
+                    let vis: Vec<String> = l
+                        .visible()
+                        .iter()
+                        .map(|&i| l.issues[i].key.clone())
+                        .collect();
+                    if vis.iter().all(|k| l.marked.contains(k)) {
+                        l.marked.clear();
+                    } else {
+                        l.marked.extend(vis);
+                    }
+                }
+            }
+            KeyCode::Char('K') => self.rank(-1),
+            KeyCode::Char('J') => self.rank(1),
+            KeyCode::Char('n') => self.create_form(),
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
                 if let Some(View::List(l)) = self.stack.last()
                     && let Some(i) = l.selected()
@@ -572,7 +954,10 @@ impl App {
                     self.push_detail(key);
                 }
             }
-            KeyCode::Char(c @ ('t' | 'c' | 'a' | 'A' | 'o' | 'y' | 'Y')) => self.action(c),
+            KeyCode::Char(
+                c @ ('t' | 'c' | 'a' | 'A' | 'o' | 'y' | 'Y' | 'e' | 'E' | 'w' | 'W' | 'L' | 'D'
+                | 'm' | 'B' | 'b'),
+            ) => self.action(c),
             _ => {}
         }
     }
@@ -614,25 +999,51 @@ impl App {
         self.jobs.extend(fetch);
     }
 
+    /// K/J: moves the selected issue up or down one place and ranks it there.
+    fn rank(&mut self, dir: i64) {
+        let Some(View::List(l)) = self.stack.last_mut() else {
+            return;
+        };
+        if !l.filter.is_empty() {
+            return self.toast("clear the filter to rank");
+        }
+        let (cur, n) = (l.cursor, l.issues.len());
+        let other = cur as i64 + dir;
+        if l.issues.get(cur).is_none() || other < 0 || other as usize >= n {
+            return;
+        }
+        let other = other as usize;
+        let key = l.issues[cur].key.clone();
+        let neighbour = l.issues[other].key.clone();
+        l.issues.swap(cur, other);
+        l.cursor = other;
+        let (before, after) = if dir < 0 {
+            (Some(neighbour), None)
+        } else {
+            (None, Some(neighbour))
+        };
+        self.jobs.push(Job::Rank {
+            keys: vec![key],
+            before,
+            after,
+        });
+    }
+
     fn action(&mut self, c: char) {
         let Some(issue) = self.selected() else {
             return self.toast("no issue selected");
         };
         let key = issue.key.clone();
+        let keys = self.targets();
         match c {
             't' => {
-                self.jobs.push(Job::Transitions { key: key.clone() });
-                self.popup = Some(Popup::Picker(Picker {
-                    title: format!("move {key} to"),
-                    kind: PickKind::Transition { key },
-                    items: Vec::new(),
-                    fixed: Vec::new(),
-                    remote: None,
-                    query: String::new(),
-                    cursor: 0,
-                    loading: true,
-                    seq: 0,
-                }));
+                self.jobs.push(Job::Transitions {
+                    key: keys[0].clone(),
+                });
+                let title = format!("move {} to", keys_label(&keys));
+                self.popup = Some(Popup::Picker(
+                    Picker::new(title, PickKind::Transition { keys }).loading(),
+                ));
             }
             'c' => {
                 self.popup = Some(Popup::Comment {
@@ -644,42 +1055,93 @@ impl App {
             'a' => {
                 let mut fixed = Vec::new();
                 if let Some(me) = &self.me {
-                    fixed.push(PickItem {
-                        label: "me".into(),
-                        detail: me.display_name.clone(),
-                        value: me.account_id.clone(),
-                    });
+                    fixed.push(PickItem::new("me", &me.display_name, &me.account_id));
                 }
-                fixed.push(PickItem {
-                    label: "unassigned".into(),
-                    detail: "remove the assignee".into(),
-                    value: String::new(),
+                fixed.push(PickItem::new("unassigned", "remove the assignee", ""));
+                let mut p = Picker::new(
+                    format!("assign {} (type a name)", keys_label(&keys)),
+                    PickKind::Assign { keys },
+                );
+                p.fixed = fixed;
+                p.remote = Some(Remote::Assignable {
+                    project: Self::project_of(&key),
                 });
-                self.popup = Some(Popup::Picker(Picker {
-                    title: format!("assign {key} (type a name)"),
-                    remote: Some(Remote::Assignable {
-                        project: Self::project_of(&key),
-                    }),
-                    kind: PickKind::Assign { key },
-                    items: Vec::new(),
-                    fixed,
-                    query: String::new(),
-                    cursor: 0,
-                    loading: false,
-                    seq: 0,
-                }));
+                self.popup = Some(Popup::Picker(p));
             }
             'A' => match &self.me {
                 Some(me) => {
                     let account = Some(me.account_id.clone());
                     self.jobs.push(Job::Assign {
-                        key,
+                        keys,
                         account,
                         label: "me".into(),
                     });
+                    self.clear_marks();
                 }
                 None => self.toast_err("your account is still loading; try again"),
             },
+            'e' => {
+                let items = vec![
+                    PickItem::new("summary", &issue.fields.summary, "summary"),
+                    PickItem::new("priority", issue.priority(), "priority"),
+                    PickItem::new("labels", issue.fields.labels.join(" "), "labels"),
+                    PickItem::new("description", "in $EDITOR", "description"),
+                    PickItem::new("assignee", issue.assignee(), "assignee"),
+                ];
+                let p = Picker::new(format!("edit {key}"), PickKind::EditField { key })
+                    .with_items(items);
+                self.popup = Some(Popup::Picker(p));
+            }
+            'E' => self.edit_description(&issue),
+            'w' => {
+                self.popup = Some(Popup::Input {
+                    title: format!("log work on {key} (e.g. 1h 30m reviewed PR)"),
+                    text: String::new(),
+                    purpose: InputFor::Worklog { key },
+                })
+            }
+            'W' => match &self.me {
+                Some(me) => {
+                    let watching = issue.fields.watches.as_ref().is_some_and(|w| w.is_watching);
+                    self.jobs.push(Job::Watch {
+                        keys,
+                        account: me.account_id.clone(),
+                        watch: !watching,
+                    });
+                    self.clear_marks();
+                }
+                None => self.toast_err("your account is still loading; try again"),
+            },
+            'L' => {
+                self.jobs.push(Job::LinkTypes);
+                self.popup = Some(Popup::Picker(
+                    Picker::new(format!("{key} …"), PickKind::LinkType { key }).loading(),
+                ));
+            }
+            'D' => {
+                self.popup = Some(Popup::Confirm {
+                    text: format!(
+                        "Delete {key}? This cannot be undone. y deletes, any other key cancels."
+                    ),
+                    job: Job::Delete { key },
+                })
+            }
+            'm' => {
+                let project = Self::project_of(&key);
+                match self.cfg.board_id(&project) {
+                    Some(board) => {
+                        self.jobs.push(Job::Sprints { board });
+                        let p = Picker::new(format!("move {} to sprint", keys_label(&keys)), PickKind::Sprint { keys });
+                        self.popup = Some(Popup::Picker(p.loading()));
+                    }
+                    None => self.toast_err(format!("no board for {project}: add `board: {{id: N}}` under the project in the config")),
+                }
+            }
+            'B' => {
+                self.toast(format!("moving {} to the backlog…", keys_label(&keys)));
+                self.jobs.push(Job::MoveToBacklog { keys });
+                self.clear_marks();
+            }
             'o' => {
                 self.effects.push(Effect::Open(self.cfg.browse_url(&key)));
                 self.toast(format!("opened {key} in the browser"));
@@ -692,22 +1154,55 @@ impl App {
                 self.effects.push(Effect::Copy(self.cfg.browse_url(&key)));
                 self.toast("copied URL");
             }
+            'b' => {
+                let name = branch_name(&key, &issue.fields.summary, issue.kind());
+                self.toast(format!("copied {name}"));
+                self.effects.push(Effect::Copy(name));
+            }
             _ => {}
         }
     }
 
-    fn user_picker(&mut self, query: &str) {
-        self.popup = Some(Popup::Picker(Picker {
-            title: "issues assigned to (type a name)".into(),
-            kind: PickKind::User,
-            items: Vec::new(),
-            fixed: Vec::new(),
-            remote: Some(Remote::Users),
-            query: query.to_owned(),
-            cursor: 0,
-            loading: false,
-            seq: 0,
+    fn edit_description(&mut self, issue: &Issue) {
+        let key = issue.key.clone();
+        // Lists don't fetch descriptions; the detail view has it already.
+        let loaded = matches!(self.stack.last(), Some(View::Detail(d)) if d.issue.is_some());
+        if loaded {
+            let text = issue
+                .fields
+                .description
+                .as_ref()
+                .map(|d| crate::jira::adf::to_lines(d).join("\n"))
+                .unwrap_or_default();
+            self.effects.push(Effect::Editor {
+                purpose: EditFor::Description { key },
+                text,
+            });
+        } else {
+            self.jobs.push(Job::DescriptionForEdit { key });
+        }
+    }
+
+    fn create_form(&mut self) {
+        if self.project.is_empty() {
+            return self.toast_err("no project selected: switch with ctrl+p");
+        }
+        self.jobs.push(Job::IssueTypes {
+            project: self.project.clone(),
+        });
+        self.popup = Some(Popup::Create(CreateForm {
+            project: self.project.clone(),
+            focus: 1,
+            loading: true,
+            ..Default::default()
         }));
+    }
+
+    fn user_picker(&mut self, query: &str) {
+        let mut p = Picker::new("issues assigned to (type a name)", PickKind::User);
+        p.remote = Some(Remote::Users);
+        p.query = query.to_owned();
+        self.popup = Some(Popup::Picker(p));
         self.picker_changed();
     }
 
@@ -717,26 +1212,14 @@ impl App {
             .projects
             .iter()
             .filter(|(_, p)| !p.project.key.is_empty())
-            .map(|(name, p)| PickItem {
-                label: name.clone(),
-                detail: p.project.key.clone(),
-                value: p.project.key.clone(),
-            })
+            .map(|(name, p)| PickItem::new(name, &p.project.key, &p.project.key))
             .collect();
         if items.is_empty() {
             return self.toast("no saved projects: use :project KEY");
         }
-        self.popup = Some(Popup::Picker(Picker {
-            title: "switch project".into(),
-            kind: PickKind::Project,
-            items,
-            fixed: Vec::new(),
-            remote: None,
-            query: String::new(),
-            cursor: 0,
-            loading: false,
-            seq: 0,
-        }));
+        self.popup = Some(Popup::Picker(
+            Picker::new("switch project", PickKind::Project).with_items(items),
+        ));
     }
 
     fn switch_project(&mut self, key: String) {
@@ -823,6 +1306,13 @@ impl App {
                     self.exec(cmd);
                 }
             }
+            Popup::Confirm { job, .. } => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.jobs.push(job);
+                } else {
+                    self.toast("cancelled");
+                }
+            }
             Popup::Cmdline(mut line) => match k.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => self.exec(&line),
@@ -836,6 +1326,41 @@ impl App {
                     self.popup = Some(Popup::Cmdline(line));
                 }
                 _ => self.popup = Some(Popup::Cmdline(line)),
+            },
+            Popup::Input {
+                title,
+                mut text,
+                purpose,
+            } => match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    if let Err(e) = self.submit_input(purpose.clone(), text.trim()) {
+                        self.toast_err(e);
+                        self.popup = Some(Popup::Input {
+                            title,
+                            text,
+                            purpose,
+                        });
+                    }
+                }
+                KeyCode::Backspace => {
+                    text.pop();
+                    self.popup = Some(Popup::Input {
+                        title,
+                        text,
+                        purpose,
+                    });
+                }
+                _ => {
+                    if let Some(c) = plain_char(&k) {
+                        text.push(c);
+                    }
+                    self.popup = Some(Popup::Input {
+                        title,
+                        text,
+                        purpose,
+                    });
+                }
             },
             Popup::Comment {
                 key,
@@ -854,6 +1379,13 @@ impl App {
                         self.toast(format!("sending comment to {key}…"));
                         self.jobs.push(Job::Comment { key, text });
                     }
+                    return;
+                }
+                if ctrl(&k, 'e') {
+                    self.effects.push(Effect::Editor {
+                        purpose: EditFor::Comment { key },
+                        text,
+                    });
                     return;
                 }
                 match k.code {
@@ -884,16 +1416,77 @@ impl App {
                             armed: false,
                         });
                     }
-                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        text.push(c);
+                    _ => {
+                        if let Some(c) = plain_char(&k) {
+                            text.push(c);
+                        }
                         self.popup = Some(Popup::Comment {
                             key,
                             text,
                             armed: false,
                         });
                     }
-                    _ => self.popup = Some(Popup::Comment { key, text, armed }),
                 }
+            }
+            Popup::Create(mut f) => {
+                if ctrl(&k, 's') {
+                    if f.loading || f.types.is_empty() {
+                        self.toast_err("issue types are still loading");
+                    } else if f.summary.trim().is_empty() {
+                        self.toast_err("a summary is required");
+                    } else {
+                        self.jobs.push(Job::Create {
+                            project: f.project.clone(),
+                            kind: f.types[f.kind].clone(),
+                            summary: f.summary.trim().to_owned(),
+                            description: f.description.clone(),
+                        });
+                        self.toast(format!("creating in {}…", f.project));
+                        self.stashed_create = Some(f);
+                        return;
+                    }
+                    self.popup = Some(Popup::Create(f));
+                    return;
+                }
+                if ctrl(&k, 'e') {
+                    let text = f.description.clone();
+                    self.stashed_create = Some(f);
+                    self.effects.push(Effect::Editor {
+                        purpose: EditFor::CreateDescription,
+                        text,
+                    });
+                    return;
+                }
+                match k.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Tab => f.focus = (f.focus + 1) % 3,
+                    KeyCode::BackTab => f.focus = (f.focus + 2) % 3,
+                    KeyCode::Left if f.focus == 0 && !f.types.is_empty() => {
+                        f.kind = (f.kind + f.types.len() - 1) % f.types.len()
+                    }
+                    KeyCode::Right if f.focus == 0 && !f.types.is_empty() => {
+                        f.kind = (f.kind + 1) % f.types.len()
+                    }
+                    KeyCode::Enter if f.focus < 2 => f.focus += 1,
+                    KeyCode::Enter => f.description.push('\n'),
+                    KeyCode::Backspace => {
+                        match f.focus {
+                            1 => f.summary.pop(),
+                            2 => f.description.pop(),
+                            _ => None,
+                        };
+                    }
+                    _ => {
+                        if let Some(c) = plain_char(&k) {
+                            match f.focus {
+                                1 => f.summary.push(c),
+                                2 => f.description.push(c),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                self.popup = Some(Popup::Create(f));
             }
             Popup::Picker(mut p) => {
                 let n = p.shown().len();
@@ -913,12 +1506,13 @@ impl App {
                         self.popup = Some(Popup::Picker(p));
                         return self.picker_changed();
                     }
-                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        p.query.push(c);
-                        self.popup = Some(Popup::Picker(p));
-                        return self.picker_changed();
+                    _ => {
+                        if let Some(c) = plain_char(&k) {
+                            p.query.push(c);
+                            self.popup = Some(Popup::Picker(p));
+                            return self.picker_changed();
+                        }
                     }
-                    _ => {}
                 }
                 self.popup = Some(Popup::Picker(p));
             }
@@ -932,11 +1526,12 @@ impl App {
                 }
                 if ctrl(&k, 'q') && !s.input.trim().is_empty() {
                     let text = s.input.trim().to_owned();
-                    return self.push_list(ListSpec::new(
+                    let spec = ListSpec::new(
                         "search",
                         format!("Search: {text}"),
                         jql::text_search(&self.project, &text),
-                    ));
+                    );
+                    return self.push_list(spec);
                 }
                 match k.code {
                     KeyCode::Esc => {}
@@ -954,15 +1549,79 @@ impl App {
                         self.popup = Some(Popup::Search(s));
                         self.search_changed();
                     }
-                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        s.input.push(c);
+                    _ => {
+                        let typed = plain_char(&k);
+                        if let Some(c) = typed {
+                            s.input.push(c);
+                        }
                         self.popup = Some(Popup::Search(s));
-                        self.search_changed();
+                        if typed.is_some() {
+                            self.search_changed();
+                        }
                     }
-                    _ => self.popup = Some(Popup::Search(s)),
                 }
             }
         }
+    }
+
+    fn submit_input(&mut self, purpose: InputFor, text: &str) -> Result<(), String> {
+        match purpose {
+            InputFor::Summary { key } => {
+                if text.is_empty() {
+                    return Err("a summary is required".into());
+                }
+                self.jobs.push(Job::Edit {
+                    key,
+                    fields: json!({ "summary": text }),
+                    what: "summary".into(),
+                });
+            }
+            InputFor::Labels { key } => {
+                let labels: Vec<&str> = text.split([' ', ',']).filter(|l| !l.is_empty()).collect();
+                self.jobs.push(Job::Edit {
+                    key,
+                    fields: json!({ "labels": labels }),
+                    what: "labels".into(),
+                });
+            }
+            InputFor::Worklog { key } => {
+                let (spent, comment) = parse_worklog(text)?;
+                self.jobs.push(Job::Worklog {
+                    key,
+                    spent,
+                    comment,
+                });
+            }
+            InputFor::LinkTarget {
+                key,
+                type_name,
+                outward,
+                verb,
+            } => {
+                let other = text.to_uppercase();
+                let other = if other.chars().all(|c| c.is_ascii_digit()) && !other.is_empty() {
+                    format!("{}-{other}", Self::project_of(&key))
+                } else {
+                    other
+                };
+                if !jql::is_issue_key(&other) {
+                    return Err(format!("not an issue key: {other}"));
+                }
+                // Jira reads a link as "<outwardIssue> <outward> <inwardIssue>".
+                let (inward, outward_key) = if outward {
+                    (other.clone(), key.clone())
+                } else {
+                    (key.clone(), other.clone())
+                };
+                self.jobs.push(Job::Link {
+                    inward,
+                    outward: outward_key,
+                    type_name,
+                    label: format!("{key} {verb} {other}"),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn search_enter(&mut self, input: &str, selected: Option<String>) {
@@ -991,28 +1650,97 @@ impl App {
 
     fn pick(&mut self, kind: PickKind, it: PickItem) {
         match kind {
-            PickKind::Transition { key } => {
-                self.toast(format!("moving {key}…"));
+            PickKind::Transition { keys } => {
+                self.toast(format!("moving {}…", keys_label(&keys)));
                 self.jobs.push(Job::Transition {
-                    key,
+                    keys,
                     id: it.value,
                     name: it.label,
                 });
+                self.clear_marks();
             }
-            PickKind::Assign { key } => {
+            PickKind::Assign { keys } => {
                 let (account, label) = if it.value.is_empty() {
                     (None, "nobody".into())
                 } else {
                     (Some(it.value), it.label)
                 };
                 self.jobs.push(Job::Assign {
-                    key,
+                    keys,
                     account,
                     label,
                 });
+                self.clear_marks();
             }
             PickKind::User => self.replace(jql::user_list(&it.value, &it.label)),
             PickKind::Project => self.switch_project(it.value),
+            PickKind::EditField { key } => {
+                let issue = self.selected().unwrap_or_default();
+                match it.value.as_str() {
+                    "summary" => {
+                        self.popup = Some(Popup::Input {
+                            title: format!("summary of {key}"),
+                            text: issue.fields.summary.clone(),
+                            purpose: InputFor::Summary { key },
+                        })
+                    }
+                    "labels" => {
+                        self.popup = Some(Popup::Input {
+                            title: format!("labels of {key} (space or comma separated)"),
+                            text: issue.fields.labels.join(" "),
+                            purpose: InputFor::Labels { key },
+                        })
+                    }
+                    "priority" => {
+                        let items = PRIORITIES
+                            .iter()
+                            .map(|p| PickItem::new(*p, "", *p))
+                            .collect();
+                        let p =
+                            Picker::new(format!("priority of {key}"), PickKind::Priority { key })
+                                .with_items(items);
+                        self.popup = Some(Popup::Picker(p));
+                    }
+                    "description" => self.edit_description(&issue),
+                    "assignee" => self.action('a'),
+                    _ => {}
+                }
+            }
+            PickKind::Priority { key } => {
+                self.jobs.push(Job::Edit {
+                    key,
+                    fields: json!({ "priority": { "name": it.value } }),
+                    what: "priority".into(),
+                });
+            }
+            PickKind::LinkType { key } => {
+                let (dir, name) = it
+                    .value
+                    .split_once('|')
+                    .unwrap_or(("out", it.value.as_str()));
+                self.popup = Some(Popup::Input {
+                    title: format!("{key} {} … (issue key)", it.label),
+                    text: String::new(),
+                    purpose: InputFor::LinkTarget {
+                        key,
+                        type_name: name.to_owned(),
+                        outward: dir == "out",
+                        verb: it.label,
+                    },
+                });
+            }
+            PickKind::Sprint { keys } => match it.value.parse() {
+                Ok(sprint) => {
+                    self.toast(format!("moving {} to {}…", keys_label(&keys), it.label));
+                    self.jobs.push(Job::MoveToSprint {
+                        keys,
+                        sprint,
+                        name: it.label,
+                    });
+                    self.clear_marks();
+                }
+                Err(_) => self.toast_err("bad sprint id"),
+            },
         }
     }
 
@@ -1028,6 +1756,7 @@ impl App {
             "help" | "h" => self.popup = Some(Popup::Help),
             "search" | "s" | "find" => self.open_search(arg.to_owned()),
             "user" | "who" => self.user_picker(arg),
+            "new" | "create" => self.create_form(),
             "project" | "p" => {
                 if arg.is_empty() {
                     self.project_picker();
@@ -1065,5 +1794,47 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn worklog_needs_a_leading_duration() {
+        assert_eq!(
+            parse_worklog("1h 30m reviewed PR"),
+            Ok(("1h 30m".into(), "reviewed PR".into()))
+        );
+        assert_eq!(parse_worklog("2h"), Ok(("2h".into(), String::new())));
+        assert_eq!(
+            parse_worklog("1.5d spike"),
+            Ok(("1.5d".into(), "spike".into()))
+        );
+        assert_eq!(parse_worklog("1h30m x"), Ok(("1h30m".into(), "x".into())));
+        assert!(parse_worklog("soon").is_err());
+        assert!(parse_worklog("2hours").is_err());
+    }
+
+    #[test]
+    fn branch_names_match_jt() {
+        assert_eq!(
+            branch_name("data-12", "Add retry to the loader!", "Story"),
+            "feat/DATA-12-add-retry-to-the-loader"
+        );
+        assert_eq!(
+            branch_name("DATA-3", "Nightly job fails", "Bug"),
+            "fix/DATA-3-nightly-job-fails"
+        );
+        assert_eq!(
+            branch_name(
+                "A-1",
+                "A very long summary that goes on and on beyond forty characters",
+                "Task"
+            ),
+            "feat/A-1-a-very-long-summary-that-goes-on-and-on"
+        );
+        assert_eq!(branch_name("A-1", "!!!", "Task"), "feat/A-1");
     }
 }

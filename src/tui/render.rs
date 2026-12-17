@@ -95,8 +95,12 @@ impl App {
             ),
             // Write actions only live behind keys, so name them whenever an
             // issue is selected; otherwise the UI reads as view-only.
+            None if self.marked() > 0 => muted(format!(
+                "{} marked · t a A W m B act on all · esc clears ",
+                self.marked()
+            )),
             None if self.selected().is_some() => {
-                muted("t status · c comment · a assign · o browser · ? keys ")
+                muted("t status · c comment · e edit · a assign · w log · o browser · ? keys ")
             }
             None => muted("space menu · : cmd · ctrl+k search · ? help "),
         };
@@ -142,10 +146,19 @@ impl App {
                     ("esc / h / q", "back (q quits at the top)"),
                     ("/", "filter the list"),
                     ("t", "change status (transition)"),
-                    ("c", "comment (ctrl+s sends)"),
+                    ("c", "comment (ctrl+s sends, ctrl+e $EDITOR)"),
+                    ("e / E", "edit a field / description in $EDITOR"),
                     ("a / A", "assign / assign to me"),
+                    ("n", "new issue"),
+                    ("w", "log work (1h 30m comment)"),
+                    ("W", "watch / unwatch"),
+                    ("L", "link to another issue"),
+                    ("m / B", "move to sprint / backlog"),
+                    ("v / V", "mark / mark all (bulk t a A W m B)"),
+                    ("K / J", "rank up / down"),
+                    ("D", "delete (asks first)"),
                     ("o", "open in browser"),
-                    ("y / Y", "copy key / URL"),
+                    ("y / Y / b", "copy key / URL / git branch name"),
                     ("space", "menu: lists, other user, project"),
                     (
                         ":",
@@ -247,6 +260,78 @@ impl App {
                     lines,
                 );
             }
+            Popup::Input { title, text, .. } => {
+                draw_box(
+                    f,
+                    centered(body, 80, 3),
+                    title,
+                    vec![Line::from(vec![
+                        Span::styled("› ", Style::new().fg(ACCENT)),
+                        Span::raw(format!("{text}█")),
+                    ])],
+                );
+            }
+            Popup::Confirm { text, .. } => {
+                let area = centered(body, 70, 4);
+                f.render_widget(Clear, area);
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        text.clone(),
+                        Style::new().fg(TEXT),
+                    )))
+                    .wrap(Wrap { trim: true })
+                    .block(
+                        Block::bordered()
+                            .border_style(Style::new().fg(RED))
+                            .title(" confirm "),
+                    ),
+                    area,
+                );
+            }
+            Popup::Create(c) => {
+                let focus = |i: u8| {
+                    if c.focus == i {
+                        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(MUTED)
+                    }
+                };
+                let cursor = |i: u8| if c.focus == i { "█" } else { "" };
+                let kind = if c.loading {
+                    "loading…".to_owned()
+                } else {
+                    c.types.get(c.kind).cloned().unwrap_or_else(|| "–".into())
+                };
+                let mut lines = vec![
+                    Line::from(vec![
+                        Span::styled(" Type     ", focus(0)),
+                        Span::styled(format!("‹ {kind} ›"), Style::new().fg(TEXT)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(" Summary  ", focus(1)),
+                        Span::styled(format!("{}{}", c.summary, cursor(1)), Style::new().fg(TEXT)),
+                    ]),
+                    Line::raw(""),
+                    Line::from(Span::styled(" Description", focus(2))),
+                ];
+                let desc: Vec<&str> = c.description.split('\n').collect();
+                let n = desc.len();
+                for (i, l) in desc.into_iter().enumerate() {
+                    let tail = if i + 1 == n { cursor(2) } else { "" };
+                    lines.push(Line::raw(format!("  {l}{tail}")));
+                }
+                let area = centered(body, 90, body.height * 2 / 3);
+                f.render_widget(Clear, area);
+                f.render_widget(
+                    Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                        Block::bordered()
+                            .border_style(Style::new().fg(ACCENT))
+                            .title(format!(" new issue in {} ", c.project))
+                            .title_bottom(" tab next · ←/→ type · ctrl+e $EDITOR · ctrl+s create · esc cancel "),
+                    ),
+                    area,
+                );
+            }
             Popup::Search(s) => {
                 let mut lines = vec![
                     Line::from(vec![
@@ -320,8 +405,13 @@ fn render_list(f: &mut Frame, area: Rect, l: &mut ListView, now: i64) {
         format!("{}/{}", vis.len(), l.issues.len())
     };
     let more = if l.next.is_some() { "+" } else { "" };
+    let marks = if l.marked.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} marked", l.marked.len())
+    };
     let mut header = vec![Span::styled(
-        format!(" {} ({count}{more}) ", l.spec.title),
+        format!(" {} ({count}{more}{marks}) ", l.spec.title),
         Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
     )];
     if l.filtering || !l.filter.is_empty() {
@@ -359,13 +449,22 @@ fn render_list(f: &mut Frame, area: Rect, l: &mut ListView, now: i64) {
     for (row, &i) in vis.iter().enumerate().skip(l.offset).take(rows) {
         let is: &Issue = &l.issues[i];
         let selected = row == l.cursor;
+        let marked = l.marked.contains(&is.key);
         let base = if selected {
             Style::new().bg(SEL_BG)
         } else {
             Style::new()
         };
         lines.push(Line::from(vec![
-            Span::styled(if selected { "▌ " } else { "  " }, base.fg(ACCENT)),
+            Span::styled(
+                match (selected, marked) {
+                    (true, true) => "▌●",
+                    (true, false) => "▌ ",
+                    (false, true) => " ●",
+                    (false, false) => "  ",
+                },
+                base.fg(if marked { YELLOW } else { ACCENT }),
+            ),
             Span::styled(
                 fit(&is.key, key_w),
                 base.fg(ACCENT).add_modifier(if selected {
@@ -465,6 +564,16 @@ fn render_detail(f: &mut Frame, area: Rect, d: &mut DetailView, url: &str, now: 
             "Parent",
             dash(fl.parent.as_ref().map_or("", |p| p.key.as_str())),
         ),
+        (
+            "Watchers",
+            fl.watches.as_ref().map_or("–".into(), |w| {
+                format!(
+                    "{}{}",
+                    w.watch_count,
+                    if w.is_watching { " (you)" } else { "" }
+                )
+            }),
+        ),
         ("Created", dash(&time::ago(fl.created.as_deref(), now))),
         ("Updated", dash(&time::ago(fl.updated.as_deref(), now))),
     ];
@@ -489,6 +598,36 @@ fn render_detail(f: &mut Frame, area: Rect, d: &mut DetailView, url: &str, now: 
                 .map(|l| Line::raw(format!("   {l}"))),
         ),
         _ => lines.push(Line::from(muted("   no description"))),
+    }
+    let row = |rel: &str, i: &Issue| {
+        Line::from(vec![
+            muted(format!("   {} ", fit(rel, 16))),
+            Span::styled(format!("{} ", i.key), Style::new().fg(ACCENT)),
+            Span::styled(
+                format!("{} ", i.status()),
+                Style::new().fg(status_color(i.status_category())),
+            ),
+            Span::styled(i.fields.summary.clone(), Style::new().fg(TEXT)),
+        ])
+    };
+    if !fl.issue_links.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(section("Links".into()));
+        for link in &fl.issue_links {
+            if let Some(o) = &link.outward_issue {
+                lines.push(row(&link.kind.outward, o));
+            }
+            if let Some(i) = &link.inward_issue {
+                lines.push(row(&link.kind.inward, i));
+            }
+        }
+    }
+    if !fl.subtasks.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(section(format!("Sub-tasks ({})", fl.subtasks.len())));
+        for st in &fl.subtasks {
+            lines.push(row("sub-task", st));
+        }
     }
     if let Some(c) = &fl.comment {
         lines.push(Line::raw(""));

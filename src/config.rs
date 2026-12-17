@@ -24,6 +24,12 @@ pub struct Config {
     /// Top-level project, as `jt init` wrote it.
     #[serde(skip_serializing_if = "ProjectRef::is_empty")]
     pub project: ProjectRef,
+    /// `name: "move $1 \"In Progress\""` runs as `rjira move ARG "In Progress"`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
+    /// Top-level board, as `jt init` wrote it: `{id: 1, ...}`.
+    #[serde(skip_serializing_if = "serde_yaml_ng::Value::is_null")]
+    pub board: serde_yaml_ng::Value,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub saved_queries: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -150,6 +156,24 @@ impl Config {
         self.project.key.clone()
     }
 
+    /// The agile board for a project key: the saved project's board, else
+    /// the top-level one when it belongs to the same project.
+    pub fn board_id(&self, project_key: &str) -> Option<u64> {
+        let id = |v: &serde_yaml_ng::Value| {
+            v.get("id")
+                .and_then(|i| i.as_u64().or_else(|| i.as_str()?.parse().ok()))
+        };
+        self.projects
+            .values()
+            .filter(|p| p.project.key.eq_ignore_ascii_case(project_key))
+            .find_map(|p| id(&p.board))
+            .or_else(|| {
+                (self.project.key.is_empty() || self.project.key.eq_ignore_ascii_case(project_key))
+                    .then(|| id(&self.board))
+                    .flatten()
+            })
+    }
+
     pub fn browse_url(&self, key: &str) -> String {
         format!("{}/browse/{key}", self.server.trim_end_matches('/'))
     }
@@ -195,6 +219,12 @@ tui: {start: mine, watch_interval: 5m}
             "project = {project} AND status = Blocked"
         );
         assert_eq!(c.tui.start, "mine");
+        assert_eq!(c.board_id("DATA"), Some(142));
+        assert_eq!(
+            c.board_id("OPS"),
+            None,
+            "an empty board string means no board"
+        );
         assert_eq!(
             c.browse_url("DATA-1"),
             "https://example.atlassian.net/browse/DATA-1"

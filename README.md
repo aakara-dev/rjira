@@ -62,9 +62,26 @@ It isn't read-only. Select an issue and:
 | `t` | change status (pick a transition) |
 | `c` | comment (`enter` new line, `ctrl+s` send) |
 | `a` / `A` | assign (type a name) / assign to me |
+| `e` | edit summary, priority, labels, description or assignee |
+| `E` | edit the description in `$EDITOR` |
+| `n` | new issue (`tab` moves between fields, `ctrl+s` creates) |
+| `w` | log work: `1h 30m reviewed PR` (must start with a duration) |
+| `W` | watch / unwatch |
+| `L` | link to another issue (`blocks`, `relates to`, ...) |
+| `m` / `B` | move to a sprint / to the backlog |
+| `K` / `J` | rank up / down |
+| `D` | delete (asks first) |
 | `o` | open in the browser |
-| `y` / `Y` | copy key / URL |
-| `enter` | full issue: description, comments, URL |
+| `y` / `Y` / `b` | copy key / URL / git branch name (`feat/KEY-slug`, `fix/` for bugs) |
+| `enter` | full issue: description, links, sub-tasks, comments, URL |
+
+Mark issues with `v` (or all with `V`), then `t`, `a`, `A`, `W`, `m` or `B`
+act on all marked issues. `esc` clears the marks. In the comment box and the
+new-issue form, `ctrl+e` opens `$EDITOR` (`$VISUAL` first, default `vi`).
+
+`m` needs the board id: run `rjira boards` and add it to the project in the
+config (`board: {id: 42}`). Kanban boards have no sprints, so Jira answers
+"The board does not support sprints".
 
 Whenever an issue is selected, the status bar shows the main keys.
 
@@ -105,6 +122,39 @@ rjira comment DATA-12 "Deployed to staging"
 git log -1 --format=%B | rjira comment DATA-12 -   # comment from stdin
 rjira open DATA-12
 rjira -p ops list                    # any command in another project
+
+rjira create -t Bug -s "Nightly load fails" -d -  < notes.md
+rjira edit DATA-12 --priority High --labels "etl nightly"
+rjira edit DATA-12 -e                # description in $EDITOR
+rjira assign DATA-12 ada             # name or email, "me" or "none"
+rjira worklog DATA-12 1h 30m reviewed PR
+rjira link DATA-12 blocks DATA-13    # or "is blocked by", "relates to", ...
+rjira unlink DATA-12 DATA-13
+rjira watch DATA-12                  # --off to stop
+rjira delete DATA-12                 # type the key to confirm, or --yes
+git switch -c "$(rjira branch DATA-12)"
+
+rjira boards                         # board ids, for `board:` in the config
+rjira sprint list                    # active and future sprints
+rjira sprint add 57 DATA-12 DATA-13
+rjira backlog DATA-12
+rjira rank DATA-12 --before DATA-9
+rjira releases                       # unreleased fix versions (--all for every one)
+rjira project list                   # projects you can see
+rjira project use ops                # make it the default
+
+rjira standup --copy                 # yesterday / today / blockers as markdown
+rjira find retry                     # same syntax as ctrl+k: #12 >JQL @name *saved
+rjira me; rjira serverinfo
+```
+
+Aliases live in the config and expand to rjira commands; `$1`, `$2` are
+arguments and any extra arguments are appended:
+
+```yaml
+aliases:
+  start: move $1 "In Progress"     # rjira start DATA-12
+  wip: list --jql 'assignee = currentUser() AND statusCategory = "In Progress"'
 ```
 
 ## Config
@@ -117,7 +167,7 @@ login: you@example.com        # your Atlassian account email
 installation: Cloud
 current_project: data
 projects:
-  data: {project: {key: DATA}}
+  data: {project: {key: DATA}, board: {id: 42}}   # board: for sprints (m)
   ops:  {project: {key: OPS}}
 saved_queries:                # :query NAME and *name in search
   blocked: project = {project} AND status = Blocked
@@ -140,8 +190,8 @@ Run `rjira doctor` first. It stops at the first failed check and prints a fix.
 | Copy does nothing over SSH | rjira falls back to OSC 52. Enable clipboard access for it in your terminal (for tmux: `set -g set-clipboard on`). |
 
 Reads are retried up to 3 times when Jira rate-limits (429) or a gateway
-fails (502/503/504). Writes (status, comment, assign) are never retried, so
-they can't happen twice.
+fails (502/503/504). Writes (status, comment, assign, create, ...) are never
+retried, so they can't happen twice.
 
 ## Coming from jt
 
@@ -149,9 +199,11 @@ they can't happen twice.
   `~/.config/jt/config.yml` as-is.
 - `JT_API_TOKEN` (and jira-cli's `JIRA_API_TOKEN`) still work, and the `jt`
   keyring entry is checked too.
-- Not in rjira yet: board/kanban view, creating and editing issues, worklogs,
-  links, watch, epics, standup, branches, aliases and Jira Data Center. Keep
-  `jt` around for those until they land.
+- Aliases use the same `aliases:` key but expand to rjira commands; jt's
+  `issue list ...` expansions need rewriting.
+- Not in rjira yet: the board/kanban view, home dashboard, epics view, preview
+  pane, export, themes, watch notifications and Jira Data Center. Keep `jt`
+  around for those until they land.
 
 ## Development
 

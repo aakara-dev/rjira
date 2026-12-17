@@ -28,6 +28,50 @@ pub struct Fields {
     /// Atlassian Document Format; rendered by `adf`.
     pub description: Option<Value>,
     pub comment: Option<CommentPage>,
+    pub watches: Option<Watches>,
+    #[serde(rename = "issuelinks")]
+    pub issue_links: Vec<IssueLink>,
+    pub subtasks: Vec<Issue>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Watches {
+    pub is_watching: bool,
+    pub watch_count: u32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct IssueLink {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: LinkType,
+    pub inward_issue: Option<Box<Issue>>,
+    pub outward_issue: Option<Box<Issue>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LinkType {
+    pub name: String,
+    pub inward: String,
+    pub outward: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Sprint {
+    pub id: u64,
+    pub name: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct IssueTypeInfo {
+    pub name: String,
+    pub subtask: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -138,4 +182,29 @@ impl Issue {
             .as_ref()
             .map_or("", |p| p.name.as_str())
     }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Project {
+    pub key: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Board {
+    pub id: u64,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Version {
+    pub name: String,
+    pub released: bool,
+    pub archived: bool,
+    pub release_date: Option<String>,
 }
