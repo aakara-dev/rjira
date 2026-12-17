@@ -266,6 +266,8 @@ brew update && brew upgrade rjira
 
 `DRY_RUN=1 scripts/update-tap.sh v0.2.0` prints the formula without committing.
 
+Step-by-step release, rollback and failure recovery: [docs/RUNBOOK.md](docs/RUNBOOK.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Ported behaviour from

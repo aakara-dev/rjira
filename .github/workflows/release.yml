@@ -1,5 +1,5 @@
-# Builds release binaries when a version tag is pushed (git tag v0.2.0 &&
-# git push origin v0.2.0). The release stays a draft until every build has
+# Builds release binaries when a version tag is pushed (git tag v0.1.0 &&
+# git push origin v0.1.0). The release stays a draft until every build has
 # been linted, tested and uploaded, so a failed platform never publishes.
 name: release
 
@@ -50,15 +50,11 @@ jobs:
       - name: Lint and test
         if: matrix.test
         run: |
-          # Both builds: file storage only (cargo install default), and with
-          # SQLite storage (what the release ships).
-          for features in "" "--features=sqlite"; do
-            cargo clippy --locked --all-targets --target ${{ matrix.target }} $features -- -D warnings
-            cargo test --locked --target ${{ matrix.target }} $features
-          done
+          cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+          cargo test --locked --target ${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --locked --features sqlite --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package and upload
         shell: bash
