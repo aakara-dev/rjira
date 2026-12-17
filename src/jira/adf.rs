@@ -55,26 +55,41 @@ fn block(v: &Value, indent: &str, out: &mut Vec<String>) {
         }
         "heading" => {
             let level = v["attrs"]["level"].as_u64().unwrap_or(1).clamp(1, 6) as usize;
-            out.push(format!("{indent}{} {}", "#".repeat(level), inline_all(children(v))));
+            out.push(format!(
+                "{indent}{} {}",
+                "#".repeat(level),
+                inline_all(children(v))
+            ));
             out.push(String::new());
         }
         "bulletList" | "orderedList" => {
             let ordered = v["type"] == "orderedList";
             let start = v["attrs"]["order"].as_u64().unwrap_or(1);
             for (i, item) in children(v).iter().enumerate() {
-                let marker = if ordered { format!("{}. ", start + i as u64) } else { "- ".into() };
+                let marker = if ordered {
+                    format!("{}. ", start + i as u64)
+                } else {
+                    "- ".into()
+                };
                 let mut sub = Vec::new();
                 children(item).iter().for_each(|c| block(c, "", &mut sub));
                 sub.retain(|l| !l.trim().is_empty());
                 for (j, l) in sub.iter().enumerate() {
-                    let lead = if j == 0 { marker.clone() } else { " ".repeat(marker.len()) };
+                    let lead = if j == 0 {
+                        marker.clone()
+                    } else {
+                        " ".repeat(marker.len())
+                    };
                     out.push(format!("{indent}{lead}{l}"));
                 }
             }
             out.push(String::new());
         }
         "codeBlock" => {
-            out.push(format!("{indent}```{}", v["attrs"]["language"].as_str().unwrap_or("")));
+            out.push(format!(
+                "{indent}```{}",
+                v["attrs"]["language"].as_str().unwrap_or("")
+            ));
             for l in inline_all(children(v)).lines() {
                 out.push(format!("{indent}{l}"));
             }
@@ -84,7 +99,9 @@ fn block(v: &Value, indent: &str, out: &mut Vec<String>) {
         "blockquote" | "panel" => {
             let mut sub = Vec::new();
             children(v).iter().for_each(|c| block(c, "", &mut sub));
-            sub.iter().filter(|l| !l.trim().is_empty()).for_each(|l| out.push(format!("{indent}│ {l}")));
+            sub.iter()
+                .filter(|l| !l.trim().is_empty())
+                .for_each(|l| out.push(format!("{indent}│ {l}")));
             out.push(String::new());
         }
         "rule" => {
@@ -98,7 +115,10 @@ fn block(v: &Value, indent: &str, out: &mut Vec<String>) {
                     .map(|cell| {
                         let mut sub = Vec::new();
                         children(cell).iter().for_each(|c| block(c, "", &mut sub));
-                        sub.into_iter().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ")
+                        sub.into_iter()
+                            .filter(|l| !l.trim().is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     })
                     .collect();
                 out.push(format!("{indent}| {} |", cells.join(" | ")));
@@ -131,7 +151,11 @@ fn inline(v: &Value) -> String {
             if marks.iter().any(|m| m["type"] == "code") {
                 return format!("`{text}`");
             }
-            match marks.iter().find(|m| m["type"] == "link").and_then(|m| m["attrs"]["href"].as_str()) {
+            match marks
+                .iter()
+                .find(|m| m["type"] == "link")
+                .and_then(|m| m["attrs"]["href"].as_str())
+            {
                 Some(href) if href != text => format!("{text} <{href}>"),
                 _ => text.to_owned(),
             }
@@ -139,9 +163,17 @@ fn inline(v: &Value) -> String {
         "hardBreak" => "\n".into(),
         "mention" => {
             let t = v["attrs"]["text"].as_str().unwrap_or("someone");
-            if t.starts_with('@') { t.to_owned() } else { format!("@{t}") }
+            if t.starts_with('@') {
+                t.to_owned()
+            } else {
+                format!("@{t}")
+            }
         }
-        "emoji" => v["attrs"]["text"].as_str().or(v["attrs"]["shortName"].as_str()).unwrap_or("").to_owned(),
+        "emoji" => v["attrs"]["text"]
+            .as_str()
+            .or(v["attrs"]["shortName"].as_str())
+            .unwrap_or("")
+            .to_owned(),
         "inlineCard" | "blockCard" => v["attrs"]["url"].as_str().unwrap_or("").to_owned(),
         "status" => format!("[{}]", v["attrs"]["text"].as_str().unwrap_or("")),
         "date" => v["attrs"]["timestamp"].as_str().unwrap_or("").to_owned(),
@@ -177,7 +209,18 @@ mod tests {
         ]});
         assert_eq!(
             to_lines(&doc),
-            ["## Plan", "", "ping @Ada see docs <https://x.dev> and `run()`", "", "- one", "- two", "", "```sql", "select 1", "```"]
+            [
+                "## Plan",
+                "",
+                "ping @Ada see docs <https://x.dev> and `run()`",
+                "",
+                "- one",
+                "- two",
+                "",
+                "```sql",
+                "select 1",
+                "```"
+            ]
         );
     }
 

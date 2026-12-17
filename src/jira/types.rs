@@ -119,14 +119,23 @@ impl Issue {
     }
 
     pub fn assignee(&self) -> &str {
-        self.fields.assignee.as_ref().map_or("", |u| u.display_name.as_str())
+        self.fields
+            .assignee
+            .as_ref()
+            .map_or("", |u| u.display_name.as_str())
     }
 
     pub fn kind(&self) -> &str {
-        self.fields.issue_type.as_ref().map_or("", |t| t.name.as_str())
+        self.fields
+            .issue_type
+            .as_ref()
+            .map_or("", |t| t.name.as_str())
     }
 
     pub fn priority(&self) -> &str {
-        self.fields.priority.as_ref().map_or("", |p| p.name.as_str())
+        self.fields
+            .priority
+            .as_ref()
+            .map_or("", |p| p.name.as_str())
     }
 }

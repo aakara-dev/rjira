@@ -15,18 +15,27 @@ pub fn find(cfg: &Config) -> Option<Token> {
         if let Ok(v) = std::env::var(&name)
             && !v.is_empty()
         {
-            return Some(Token { value: v, source: format!("environment ({name})") });
+            return Some(Token {
+                value: v,
+                source: format!("environment ({name})"),
+            });
         }
     }
     if let Some(v) = netrc_password(cfg) {
-        return Some(Token { value: v, source: "~/.netrc".into() });
+        return Some(Token {
+            value: v,
+            source: "~/.netrc".into(),
+        });
     }
     for service in ["rjira", "jt"] {
         if let Ok(entry) = keyring::Entry::new(service, &cfg.login)
             && let Ok(v) = entry.get_password()
             && !v.is_empty()
         {
-            return Some(Token { value: v, source: format!("OS keyring (service {service})") });
+            return Some(Token {
+                value: v,
+                source: format!("OS keyring (service {service})"),
+            });
         }
     }
     None
@@ -49,8 +58,10 @@ fn netrc_password(cfg: &Config) -> Option<String> {
 /// (or has none).
 fn parse_netrc(text: &str, host: &str, login: &str) -> Option<String> {
     let mut words = text.split_whitespace();
-    let (mut machine, mut user, mut pass): (Option<&str>, Option<&str>, Option<&str>) = (None, None, None);
-    let matches = |m: Option<&str>, u: Option<&str>| m == Some(host) && (u.is_none() || u == Some(login));
+    let (mut machine, mut user, mut pass): (Option<&str>, Option<&str>, Option<&str>) =
+        (None, None, None);
+    let matches =
+        |m: Option<&str>, u: Option<&str>| m == Some(host) && (u.is_none() || u == Some(login));
     while let Some(w) = words.next() {
         match w {
             "machine" | "default" => {
@@ -66,7 +77,11 @@ fn parse_netrc(text: &str, host: &str, login: &str) -> Option<String> {
             _ => {}
         }
     }
-    if matches(machine, user) { pass.map(str::to_owned) } else { None }
+    if matches(machine, user) {
+        pass.map(str::to_owned)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -76,7 +91,10 @@ mod tests {
     #[test]
     fn netrc_matches_host_and_login() {
         let text = "machine other.net login a password x\nmachine ex.atlassian.net login me@x.com password secret\n";
-        assert_eq!(parse_netrc(text, "ex.atlassian.net", "me@x.com").as_deref(), Some("secret"));
+        assert_eq!(
+            parse_netrc(text, "ex.atlassian.net", "me@x.com").as_deref(),
+            Some("secret")
+        );
         assert_eq!(parse_netrc(text, "ex.atlassian.net", "you@x.com"), None);
         assert_eq!(parse_netrc(text, "missing.net", "me@x.com"), None);
     }

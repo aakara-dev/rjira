@@ -35,8 +35,13 @@ struct Fake {
 
 impl Fake {
     fn new(n: usize) -> Self {
-        let issues = (1..=n).map(|i| issue(&format!("DATA-{i}"), &format!("Summary {i}"), "In Progress")).collect();
-        Fake { issues, ..Default::default() }
+        let issues = (1..=n)
+            .map(|i| issue(&format!("DATA-{i}"), &format!("Summary {i}"), "In Progress"))
+            .collect();
+        Fake {
+            issues,
+            ..Default::default()
+        }
     }
     fn log(&self, s: String) {
         self.calls.lock().unwrap().push(s);
@@ -54,7 +59,11 @@ impl Backend for Fake {
             (Some(n), Some(_)) => (self.issues[n..].to_vec(), None),
             (None, _) => (self.issues.clone(), None),
         };
-        Ok(SearchPage { issues, next_page_token: next.clone(), is_last: Some(next.is_none()) })
+        Ok(SearchPage {
+            issues,
+            next_page_token: next.clone(),
+            is_last: Some(next.is_none()),
+        })
     }
     fn issue(&self, key: &str) -> Result<Issue> {
         self.log(format!("issue {key}"));
@@ -64,7 +73,11 @@ impl Backend for Fake {
         }
     }
     fn myself(&self) -> Result<User> {
-        Ok(User { account_id: "acc-me".into(), display_name: "Me".into(), ..Default::default() })
+        Ok(User {
+            account_id: "acc-me".into(),
+            display_name: "Me".into(),
+            ..Default::default()
+        })
     }
     fn transitions(&self, key: &str) -> Result<Vec<Transition>> {
         self.log(format!("transitions {key}"));
@@ -87,11 +100,19 @@ impl Backend for Fake {
     }
     fn assignable_users(&self, project: &str, query: &str) -> Result<Vec<User>> {
         self.log(format!("assignable {project} {query}"));
-        Ok(vec![User { account_id: "acc-alan".into(), display_name: "Alan Turing".into(), ..Default::default() }])
+        Ok(vec![User {
+            account_id: "acc-alan".into(),
+            display_name: "Alan Turing".into(),
+            ..Default::default()
+        }])
     }
     fn find_users(&self, query: &str) -> Result<Vec<User>> {
         self.log(format!("users {query}"));
-        Ok(vec![User { account_id: "acc-ada".into(), display_name: "Ada Lovelace".into(), ..Default::default() }])
+        Ok(vec![User {
+            account_id: "acc-ada".into(),
+            display_name: "Ada Lovelace".into(),
+            ..Default::default()
+        }])
     }
 }
 
@@ -107,7 +128,11 @@ impl H {
             "server: https://ex.atlassian.net\nlogin: me@x.com\ninstallation: Cloud\nprojects:\n  data: {project: {key: DATA}}\n  ops: {project: {key: OPS}}\n",
         )
         .unwrap();
-        let mut h = H { app: App::new(cfg, "DATA".into(), None), fake, effects: Vec::new() };
+        let mut h = H {
+            app: App::new(cfg, "DATA".into(), None),
+            fake,
+            effects: Vec::new(),
+        };
         h.pump();
         h
     }
@@ -133,7 +158,8 @@ impl H {
     }
 
     fn ctrl(&mut self, c: char) {
-        self.app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        self.app
+            .key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
         self.pump();
     }
 
@@ -148,7 +174,17 @@ impl H {
         t.draw(|f| self.app.render(f)).unwrap();
         let buf = t.backend().buffer().clone();
         let w = buf.area().width as usize;
-        buf.content().chunks(w).map(|row| row.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned()).collect::<Vec<_>>().join("\n")
+        buf.content()
+            .chunks(w)
+            .map(|row| {
+                row.iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -158,7 +194,10 @@ fn starts_on_my_issues_and_names_write_actions() {
     let s = h.screen();
     assert!(s.contains("Assigned to me (3)"), "{s}");
     assert!(s.contains("DATA-1") && s.contains("Summary 1") && s.contains("Ada Lovelace"));
-    assert!(s.contains("t status · c comment · a assign · o browser"), "{s}");
+    assert!(
+        s.contains("t status · c comment · a assign · o browser"),
+        "{s}"
+    );
     assert!(h.fake.calls()[0].starts_with("search assignee = currentUser()"));
 }
 
@@ -168,12 +207,21 @@ fn transition_picker_moves_issue_and_refreshes() {
     h.key(KeyCode::Char('j'));
     h.key(KeyCode::Char('t'));
     let s = h.screen();
-    assert!(s.contains("move DATA-2 to") && s.contains("Start work") && s.contains("→ In Progress"), "{s}");
+    assert!(
+        s.contains("move DATA-2 to") && s.contains("Start work") && s.contains("→ In Progress"),
+        "{s}"
+    );
     h.typ("don");
     h.key(KeyCode::Enter);
     let calls = h.fake.calls();
-    assert!(calls.contains(&"transition DATA-2 31".to_owned()), "{calls:?}");
-    assert!(calls.last().unwrap().starts_with("search "), "the list reloads after a change");
+    assert!(
+        calls.contains(&"transition DATA-2 31".to_owned()),
+        "{calls:?}"
+    );
+    assert!(
+        calls.last().unwrap().starts_with("search "),
+        "the list reloads after a change"
+    );
     assert!(h.screen().contains("DATA-2 → Done"));
 }
 
@@ -187,7 +235,11 @@ fn comment_is_sent_with_ctrl_s_and_esc_needs_confirming() {
     h.key(KeyCode::Esc);
     assert!(h.app.popup.is_some(), "one esc keeps a non-empty draft");
     h.ctrl('s');
-    assert!(h.fake.calls().contains(&"comment DATA-1 hello\nworld".to_owned()));
+    assert!(
+        h.fake
+            .calls()
+            .contains(&"comment DATA-1 hello\nworld".to_owned())
+    );
     assert!(h.app.popup.is_none());
 }
 
@@ -204,7 +256,11 @@ fn assign_to_me_and_via_picker_use_account_ids() {
     // Fixed entries ("me", "unassigned") are filtered by the query, so the
     // remote match is first.
     h.key(KeyCode::Enter);
-    assert!(h.fake.calls().contains(&"assign DATA-1 acc-alan".to_owned()));
+    assert!(
+        h.fake
+            .calls()
+            .contains(&"assign DATA-1 acc-alan".to_owned())
+    );
 }
 
 #[test]
@@ -216,7 +272,10 @@ fn user_command_lists_someone_elses_issues() {
     assert!(h.fake.calls().contains(&"users ada".to_owned()));
     h.key(KeyCode::Enter);
     let last = h.fake.calls().last().unwrap().clone();
-    assert_eq!(last, r#"search assignee = "acc-ada" AND resolution = Unresolved ORDER BY updated DESC token=-"#);
+    assert_eq!(
+        last,
+        r#"search assignee = "acc-ada" AND resolution = Unresolved ORDER BY updated DESC token=-"#
+    );
     assert!(h.screen().contains("Assigned to Ada Lovelace (2)"));
 }
 
@@ -238,7 +297,10 @@ fn detail_shows_url_description_and_comments() {
     assert!(s.contains("Load orders into the lake."));
     assert!(s.contains("Comments (1)") && s.contains("Alan Turing") && s.contains("Looks good"));
     h.key(KeyCode::Char('q'));
-    assert!(h.screen().contains("Assigned to me"), "q goes back before quitting");
+    assert!(
+        h.screen().contains("Assigned to me"),
+        "q goes back before quitting"
+    );
     assert!(!h.app.quit);
 }
 
@@ -274,7 +336,12 @@ fn quick_search_runs_text_jql_and_opens_result() {
     let mut h = H::new(Fake::new(2));
     h.ctrl('k');
     h.typ("retry");
-    assert!(h.fake.calls().iter().any(|c| c.starts_with(r#"search project = "DATA" AND text ~ "retry*""#)));
+    assert!(
+        h.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with(r#"search project = "DATA" AND text ~ "retry*""#))
+    );
     h.key(KeyCode::Enter);
     assert!(h.fake.calls().contains(&"issue DATA-1".to_owned()));
 }
@@ -308,7 +375,13 @@ fn project_switch_rebuilds_the_list() {
     h.key(KeyCode::Char(':'));
     h.typ("project ops");
     h.key(KeyCode::Enter);
-    assert!(h.fake.calls().last().unwrap().starts_with(r#"search project = "OPS""#));
+    assert!(
+        h.fake
+            .calls()
+            .last()
+            .unwrap()
+            .starts_with(r#"search project = "OPS""#)
+    );
     assert_eq!(h.app.project, "OPS");
 }
 
@@ -334,5 +407,7 @@ fn myself_job_is_queued_first() {
     let mut app = App::new(cfg, "DATA".into(), Some("DATA-7".into()));
     let jobs = app.take_jobs();
     assert_eq!(jobs[0], Job::Myself);
-    assert!(jobs.contains(&Job::Issue { key: "DATA-7".into() }));
+    assert!(jobs.contains(&Job::Issue {
+        key: "DATA-7".into()
+    }));
 }

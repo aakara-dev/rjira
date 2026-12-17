@@ -11,7 +11,8 @@ use super::types::{Issue, SearchPage, ServerInfo, Transition, User};
 
 /// Fields requested for lists and issue views. Asking for *all would also
 /// return every custom field, which is most of the payload on large sites.
-const FIELDS: &str = "summary,status,issuetype,priority,assignee,reporter,labels,components,parent,created,updated";
+const FIELDS: &str =
+    "summary,status,issuetype,priority,assignee,reporter,labels,components,parent,created,updated";
 const DETAIL_FIELDS: &str = "summary,status,issuetype,priority,assignee,reporter,labels,components,parent,created,updated,description,comment";
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -73,20 +74,36 @@ impl Client {
         self
     }
 
-    fn send(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<String> {
+    fn send(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<String> {
         let url = format!("{}/rest/api/3{path}", self.base);
         for attempt in 1.. {
             let res = match method {
                 Method::Get => {
-                    let mut r = self.agent.get(&url).header("Authorization", &self.auth).header("Accept", "application/json");
+                    let mut r = self
+                        .agent
+                        .get(&url)
+                        .header("Authorization", &self.auth)
+                        .header("Accept", "application/json");
                     for (k, v) in query {
                         r = r.query(*k, *v);
                     }
                     r.call()
                 }
                 Method::Post | Method::Put => {
-                    let mut r = if matches!(method, Method::Post) { self.agent.post(&url) } else { self.agent.put(&url) };
-                    r = r.header("Authorization", &self.auth).header("Accept", "application/json");
+                    let mut r = if matches!(method, Method::Post) {
+                        self.agent.post(&url)
+                    } else {
+                        self.agent.put(&url)
+                    };
+                    r = r
+                        .header("Authorization", &self.auth)
+                        .header("Accept", "application/json");
                     for (k, v) in query {
                         r = r.query(*k, *v);
                     }
@@ -96,8 +113,15 @@ impl Client {
             let mut res = res.map_err(|e| anyhow!("cannot reach {}: {e}", self.base))?;
             let status = res.status().as_u16();
             // Only GETs are retried: repeating a POST/PUT could add a comment twice.
-            if matches!(method, Method::Get) && attempt < MAX_ATTEMPTS && matches!(status, 429 | 502 | 503 | 504) {
-                let after = res.headers().get("Retry-After").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            if matches!(method, Method::Get)
+                && attempt < MAX_ATTEMPTS
+                && matches!(status, 429 | 502 | 503 | 504)
+            {
+                let after = res
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 std::thread::sleep(self.retry_delay(after.as_deref(), attempt));
                 continue;
             }
@@ -105,7 +129,11 @@ impl Client {
             if (200..300).contains(&status) {
                 return Ok(text);
             }
-            return Err(ApiError { status, message: error_message(&text) }.into());
+            return Err(ApiError {
+                status,
+                message: error_message(&text),
+            }
+            .into());
         }
         unreachable!("the retry loop always returns")
     }
@@ -114,7 +142,9 @@ impl Client {
         if let Some(secs) = retry_after.and_then(|v| v.trim().parse::<u64>().ok()) {
             return Duration::from_secs(secs).min(MAX_DELAY);
         }
-        let jitter = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) as u64
+        let jitter = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos()) as u64
             % (self.retry_base.as_millis() as u64 / 2 + 1);
         (self.retry_base * 2u32.pow(attempt - 1) + Duration::from_millis(jitter)).min(MAX_DELAY)
     }
@@ -135,7 +165,11 @@ impl Client {
     /// One page of results; pass the previous page's token to continue.
     pub fn search(&self, jql: &str, page_token: Option<&str>, max: u32) -> Result<SearchPage> {
         let max = max.to_string();
-        let mut q = vec![("jql", jql), ("fields", FIELDS), ("maxResults", max.as_str())];
+        let mut q = vec![
+            ("jql", jql),
+            ("fields", FIELDS),
+            ("maxResults", max.as_str()),
+        ];
         if let Some(t) = page_token {
             q.push(("nextPageToken", t));
         }
@@ -151,11 +185,18 @@ impl Client {
         struct R {
             transitions: Vec<Transition>,
         }
-        Ok(self.get::<R>(&format!("/issue/{key}/transitions"), &[])?.transitions)
+        Ok(self
+            .get::<R>(&format!("/issue/{key}/transitions"), &[])?
+            .transitions)
     }
 
     pub fn transition(&self, key: &str, id: &str) -> Result<()> {
-        self.send(Method::Post, &format!("/issue/{key}/transitions"), &[], Some(&json!({"transition": {"id": id}})))?;
+        self.send(
+            Method::Post,
+            &format!("/issue/{key}/transitions"),
+            &[],
+            Some(&json!({"transition": {"id": id}})),
+        )?;
         Ok(())
     }
 
@@ -165,7 +206,12 @@ impl Client {
         let ts = self.transitions(key)?;
         let t = ts
             .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(status) || t.to.as_ref().is_some_and(|s| s.name.eq_ignore_ascii_case(status)))
+            .find(|t| {
+                t.name.eq_ignore_ascii_case(status)
+                    || t.to
+                        .as_ref()
+                        .is_some_and(|s| s.name.eq_ignore_ascii_case(status))
+            })
             .cloned();
         match t {
             Some(t) => {
@@ -174,32 +220,52 @@ impl Client {
             }
             None => {
                 let names: Vec<_> = ts.iter().map(|t| t.name.as_str()).collect();
-                bail!("{key} cannot move to {status:?}; available: {}", names.join(", "))
+                bail!(
+                    "{key} cannot move to {status:?}; available: {}",
+                    names.join(", ")
+                )
             }
         }
     }
 
     pub fn add_comment(&self, key: &str, text: &str) -> Result<()> {
-        self.send(Method::Post, &format!("/issue/{key}/comment"), &[], Some(&json!({"body": adf::from_text(text)})))?;
+        self.send(
+            Method::Post,
+            &format!("/issue/{key}/comment"),
+            &[],
+            Some(&json!({"body": adf::from_text(text)})),
+        )?;
         Ok(())
     }
 
     /// Assigns by Cloud account id; `None` unassigns.
     pub fn assign(&self, key: &str, account_id: Option<&str>) -> Result<()> {
-        self.send(Method::Put, &format!("/issue/{key}/assignee"), &[], Some(&json!({"accountId": account_id})))?;
+        self.send(
+            Method::Put,
+            &format!("/issue/{key}/assignee"),
+            &[],
+            Some(&json!({"accountId": account_id})),
+        )?;
         Ok(())
     }
 
     pub fn assignable_users(&self, project: &str, query: &str) -> Result<Vec<User>> {
-        self.get("/user/assignable/search", &[("project", project), ("query", query), ("maxResults", "20")])
+        self.get(
+            "/user/assignable/search",
+            &[("project", project), ("query", query), ("maxResults", "20")],
+        )
     }
 
     /// People matching a name or email, excluding apps and deactivated users.
     pub fn find_users(&self, query: &str) -> Result<Vec<User>> {
-        let users: Vec<User> = self.get("/user/search", &[("query", query), ("maxResults", "20")])?;
+        let users: Vec<User> =
+            self.get("/user/search", &[("query", query), ("maxResults", "20")])?;
         Ok(users
             .into_iter()
-            .filter(|u| u.account_type.as_deref().is_none_or(|t| t == "atlassian") && u.active != Some(false))
+            .filter(|u| {
+                u.account_type.as_deref().is_none_or(|t| t == "atlassian")
+                    && u.active != Some(false)
+            })
             .collect())
     }
 }
@@ -208,7 +274,11 @@ impl Client {
 fn error_message(body: &str) -> String {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         let t = body.trim();
-        return if t.is_empty() { "no details".into() } else { t.chars().take(200).collect() };
+        return if t.is_empty() {
+            "no details".into()
+        } else {
+            t.chars().take(200).collect()
+        };
     };
     let mut parts: Vec<String> = v["errorMessages"]
         .as_array()
@@ -217,16 +287,25 @@ fn error_message(body: &str) -> String {
         .filter_map(|m| m.as_str().map(str::to_owned))
         .collect();
     if let Some(errs) = v["errors"].as_object() {
-        parts.extend(errs.iter().map(|(k, m)| format!("{k}: {}", m.as_str().unwrap_or_default())));
+        parts.extend(
+            errs.iter()
+                .map(|(k, m)| format!("{k}: {}", m.as_str().unwrap_or_default())),
+        );
     }
-    if parts.is_empty() { body.chars().take(200).collect() } else { parts.join("; ") }
+    if parts.is_empty() {
+        body.chars().take(200).collect()
+    } else {
+        parts.join("; ")
+    }
 }
 
 pub(crate) fn base64(input: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for c in input.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
         for i in 0..4 {
             if i <= c.len() {
                 out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
@@ -262,20 +341,34 @@ mod tests {
 
     #[test]
     fn search_sends_fields_and_page_token_with_basic_auth() {
-        let srv = TestServer::start(vec![Reply::json(200, r#"{"issues":[{"key":"A-1","fields":{"summary":"x"}}],"nextPageToken":"t2"}"#)]);
+        let srv = TestServer::start(vec![Reply::json(
+            200,
+            r#"{"issues":[{"key":"A-1","fields":{"summary":"x"}}],"nextPageToken":"t2"}"#,
+        )]);
         let page = client(&srv).search("project = A", Some("t1"), 50).unwrap();
         assert_eq!(page.issues[0].key, "A-1");
         assert!(page.has_more());
         let req = &srv.requests()[0];
-        assert!(req.line.starts_with("GET /rest/api/3/search/jql?"), "{}", req.line);
+        assert!(
+            req.line.starts_with("GET /rest/api/3/search/jql?"),
+            "{}",
+            req.line
+        );
         assert!(req.line.contains("nextPageToken=t1"));
         assert!(req.line.contains("fields=summary%2Cstatus"));
-        assert_eq!(req.header("authorization"), Some(format!("Basic {}", base64(b"me@x.com:tok")).as_str()));
+        assert_eq!(
+            req.header("authorization"),
+            Some(format!("Basic {}", base64(b"me@x.com:tok")).as_str())
+        );
     }
 
     #[test]
     fn get_retries_transient_errors() {
-        let srv = TestServer::start(vec![Reply::json(503, "{}"), Reply::json(429, "{}"), Reply::json(200, r#"{"version":"1001.0.0"}"#)]);
+        let srv = TestServer::start(vec![
+            Reply::json(503, "{}"),
+            Reply::json(429, "{}"),
+            Reply::json(200, r#"{"version":"1001.0.0"}"#),
+        ]);
         assert_eq!(client(&srv).server_info().unwrap().version, "1001.0.0");
         assert_eq!(srv.requests().len(), 3);
     }
@@ -289,7 +382,10 @@ mod tests {
 
     #[test]
     fn errors_carry_jira_messages_and_status() {
-        let srv = TestServer::start(vec![Reply::json(404, r#"{"errorMessages":["Issue does not exist"],"errors":{}}"#)]);
+        let srv = TestServer::start(vec![Reply::json(
+            404,
+            r#"{"errorMessages":["Issue does not exist"],"errors":{}}"#,
+        )]);
         let err = client(&srv).issue("A-9").unwrap_err();
         let api = err.downcast_ref::<ApiError>().unwrap();
         assert_eq!(api.status, 404);
@@ -303,7 +399,11 @@ mod tests {
         c.assign("A-1", Some("acc-1")).unwrap();
         c.assign("A-1", None).unwrap();
         let reqs = srv.requests();
-        assert!(reqs[0].line.starts_with("PUT /rest/api/3/issue/A-1/assignee"));
+        assert!(
+            reqs[0]
+                .line
+                .starts_with("PUT /rest/api/3/issue/A-1/assignee")
+        );
         assert_eq!(json_of(&reqs[0].body), json!({"accountId": "acc-1"}));
         assert_eq!(json_of(&reqs[1].body), json!({"accountId": null}));
     }
@@ -323,10 +423,16 @@ mod tests {
         let srv = TestServer::start(vec![Reply::json(200, ts), Reply::json(204, "")]);
         let t = client(&srv).move_to("A-1", "in progress").unwrap();
         assert_eq!(t.id, "11");
-        assert_eq!(json_of(&srv.requests()[1].body), json!({"transition": {"id": "11"}}));
+        assert_eq!(
+            json_of(&srv.requests()[1].body),
+            json!({"transition": {"id": "11"}})
+        );
 
         let srv = TestServer::start(vec![Reply::json(200, ts)]);
-        let err = client(&srv).move_to("A-1", "Blocked").unwrap_err().to_string();
+        let err = client(&srv)
+            .move_to("A-1", "Blocked")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("available: Start work, Done"), "{err}");
     }
 
@@ -337,6 +443,12 @@ mod tests {
                        {"accountId":"c","displayName":"Old","accountType":"atlassian","active":false}]"#;
         let srv = TestServer::start(vec![Reply::json(200, body)]);
         let users = client(&srv).find_users("a").unwrap();
-        assert_eq!(users.iter().map(|u| u.display_name.as_str()).collect::<Vec<_>>(), ["Ada"]);
+        assert_eq!(
+            users
+                .iter()
+                .map(|u| u.display_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Ada"]
+        );
     }
 }

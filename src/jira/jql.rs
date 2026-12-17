@@ -9,7 +9,11 @@ pub struct ListSpec {
 
 impl ListSpec {
     pub fn new(name: &str, title: impl Into<String>, jql: impl Into<String>) -> Self {
-        ListSpec { name: name.into(), title: title.into(), jql: jql.into() }
+        ListSpec {
+            name: name.into(),
+            title: title.into(),
+            jql: jql.into(),
+        }
     }
 }
 
@@ -20,36 +24,106 @@ pub fn quote(s: &str) -> String {
 }
 
 fn and(clauses: &[&str]) -> String {
-    clauses.iter().filter(|c| !c.trim().is_empty()).copied().collect::<Vec<_>>().join(" AND ")
+    clauses
+        .iter()
+        .filter(|c| !c.trim().is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" AND ")
 }
 
 fn ordered(jql: String, order: &str) -> String {
-    if jql.to_uppercase().contains("ORDER BY") { jql } else { format!("{jql} ORDER BY {order}") }
+    if jql.to_uppercase().contains("ORDER BY") {
+        jql
+    } else {
+        format!("{jql} ORDER BY {order}")
+    }
 }
 
 fn project_clause(project: &str) -> String {
-    if project.is_empty() { String::new() } else { format!("project = {}", quote(project)) }
+    if project.is_empty() {
+        String::new()
+    } else {
+        format!("project = {}", quote(project))
+    }
 }
 
-pub const BUILTIN: &[&str] = &["mine", "issues", "sprint", "backlog", "recent", "watching", "reported", "bugs", "updated"];
+pub const BUILTIN: &[&str] = &[
+    "mine", "issues", "sprint", "backlog", "recent", "watching", "reported", "bugs", "updated",
+];
 
 pub fn builtin(name: &str, project: &str) -> Option<ListSpec> {
     let p = project_clause(project);
-    let in_p = |t: &str| if project.is_empty() { t.to_owned() } else { format!("{t} · {project}") };
+    let in_p = |t: &str| {
+        if project.is_empty() {
+            t.to_owned()
+        } else {
+            format!("{t} · {project}")
+        }
+    };
     Some(match name {
-        "mine" | "my" => ListSpec::new("mine", "Assigned to me", ordered(and(&["assignee = currentUser()", "resolution = Unresolved"]), "updated DESC")),
-        "issues" | "is" | "list" => ListSpec::new("issues", in_p("Issues"), ordered(and(&[&p]), "updated DESC")),
-        "sprint" | "sp" => ListSpec::new("sprint", in_p("Active sprint"), ordered(and(&[&p, "sprint in openSprints()"]), "status ASC, rank ASC")),
+        "mine" | "my" => ListSpec::new(
+            "mine",
+            "Assigned to me",
+            ordered(
+                and(&["assignee = currentUser()", "resolution = Unresolved"]),
+                "updated DESC",
+            ),
+        ),
+        "issues" | "is" | "list" => ListSpec::new(
+            "issues",
+            in_p("Issues"),
+            ordered(and(&[&p]), "updated DESC"),
+        ),
+        "sprint" | "sp" => ListSpec::new(
+            "sprint",
+            in_p("Active sprint"),
+            ordered(
+                and(&[&p, "sprint in openSprints()"]),
+                "status ASC, rank ASC",
+            ),
+        ),
         "backlog" | "bl" => ListSpec::new(
             "backlog",
             in_p("Backlog"),
-            ordered(and(&[&p, "sprint is EMPTY", "resolution = Unresolved", "issuetype not in subTaskIssueTypes()"]), "rank ASC"),
+            ordered(
+                and(&[
+                    &p,
+                    "sprint is EMPTY",
+                    "resolution = Unresolved",
+                    "issuetype not in subTaskIssueTypes()",
+                ]),
+                "rank ASC",
+            ),
         ),
-        "recent" | "history" => ListSpec::new("recent", "Recently viewed", "issuekey in issueHistory() ORDER BY lastViewed DESC"),
-        "watching" | "watch" => ListSpec::new("watching", "Watching", ordered("watcher = currentUser()".into(), "updated DESC")),
-        "reported" => ListSpec::new("reported", "Reported by me", ordered("reporter = currentUser()".into(), "created DESC")),
-        "bugs" => ListSpec::new("bugs", in_p("Open bugs"), ordered(and(&[&p, "issuetype = Bug", "resolution = Unresolved"]), "priority DESC")),
-        "updated" => ListSpec::new("updated", in_p("Updated today"), ordered(and(&[&p, "updated >= startOfDay()"]), "updated DESC")),
+        "recent" | "history" => ListSpec::new(
+            "recent",
+            "Recently viewed",
+            "issuekey in issueHistory() ORDER BY lastViewed DESC",
+        ),
+        "watching" | "watch" => ListSpec::new(
+            "watching",
+            "Watching",
+            ordered("watcher = currentUser()".into(), "updated DESC"),
+        ),
+        "reported" => ListSpec::new(
+            "reported",
+            "Reported by me",
+            ordered("reporter = currentUser()".into(), "created DESC"),
+        ),
+        "bugs" => ListSpec::new(
+            "bugs",
+            in_p("Open bugs"),
+            ordered(
+                and(&[&p, "issuetype = Bug", "resolution = Unresolved"]),
+                "priority DESC",
+            ),
+        ),
+        "updated" => ListSpec::new(
+            "updated",
+            in_p("Updated today"),
+            ordered(and(&[&p, "updated >= startOfDay()"]), "updated DESC"),
+        ),
         _ => return None,
     })
 }
@@ -59,24 +133,40 @@ pub fn user_list(account_id: &str, display_name: &str) -> ListSpec {
     ListSpec::new(
         "user",
         format!("Assigned to {display_name}"),
-        ordered(and(&[&format!("assignee = {}", quote(account_id)), "resolution = Unresolved"]), "updated DESC"),
+        ordered(
+            and(&[
+                &format!("assignee = {}", quote(account_id)),
+                "resolution = Unresolved",
+            ]),
+            "updated DESC",
+        ),
     )
 }
 
 /// Free-text search in the current project.
 pub fn text_search(project: &str, text: &str) -> String {
     let words = format!("{}*", text.trim().trim_end_matches('*'));
-    ordered(and(&[&project_clause(project), &format!("text ~ {}", quote(&words))]), "updated DESC")
+    ordered(
+        and(&[
+            &project_clause(project),
+            &format!("text ~ {}", quote(&words)),
+        ]),
+        "updated DESC",
+    )
 }
 
 /// Substitutes {project} and {me} in saved queries.
 pub fn expand(jql: &str, project: &str) -> String {
-    jql.replace("{{project}}", project).replace("{project}", project).replace("{me}", "currentUser()")
+    jql.replace("{{project}}", project)
+        .replace("{project}", project)
+        .replace("{me}", "currentUser()")
 }
 
 /// True for an issue key like DATA-12.
 pub fn is_issue_key(s: &str) -> bool {
-    let Some((p, n)) = s.split_once('-') else { return false };
+    let Some((p, n)) = s.split_once('-') else {
+        return false;
+    };
     !p.is_empty()
         && p.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -90,8 +180,14 @@ mod tests {
 
     #[test]
     fn builtins_scope_to_project() {
-        assert_eq!(builtin("issues", "DATA").unwrap().jql, r#"project = "DATA" ORDER BY updated DESC"#);
-        assert_eq!(builtin("mine", "DATA").unwrap().jql, "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC");
+        assert_eq!(
+            builtin("issues", "DATA").unwrap().jql,
+            r#"project = "DATA" ORDER BY updated DESC"#
+        );
+        assert_eq!(
+            builtin("mine", "DATA").unwrap().jql,
+            "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
+        );
         assert!(builtin("nope", "DATA").is_none());
     }
 
@@ -109,7 +205,13 @@ mod tests {
         assert!(is_issue_key("DATA-12"));
         assert!(!is_issue_key("12-DATA"));
         assert!(!is_issue_key("DATA-"));
-        assert_eq!(expand("project = {project} AND assignee = {me}", "OPS"), "project = OPS AND assignee = currentUser()");
-        assert_eq!(text_search("DATA", "retry"), r#"project = "DATA" AND text ~ "retry*" ORDER BY updated DESC"#);
+        assert_eq!(
+            expand("project = {project} AND assignee = {me}", "OPS"),
+            "project = OPS AND assignee = currentUser()"
+        );
+        assert_eq!(
+            text_search("DATA", "retry"),
+            r#"project = "DATA" AND text ~ "retry*" ORDER BY updated DESC"#
+        );
     }
 }

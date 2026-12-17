@@ -12,7 +12,10 @@ pub struct Reply {
 
 impl Reply {
     pub fn json(status: u16, body: &str) -> Self {
-        Reply { status, body: body.to_owned() }
+        Reply {
+            status,
+            body: body.to_owned(),
+        }
     }
 }
 
@@ -25,7 +28,10 @@ pub struct Request {
 
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -42,7 +48,9 @@ impl TestServer {
         let log = Arc::clone(&seen);
         std::thread::spawn(move || {
             for reply in replies {
-                let Ok((stream, _)) = listener.accept() else { return };
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();

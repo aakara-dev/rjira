@@ -73,16 +73,32 @@ fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Some(Cmd::Init) => init(),
         Some(Cmd::Doctor) => {
-            if doctor(sel) { Ok(()) } else { std::process::exit(1) }
+            if doctor(sel) {
+                Ok(())
+            } else {
+                std::process::exit(1)
+            }
         }
-        Some(Cmd::List { list, jql, plain, limit }) => {
+        Some(Cmd::List {
+            list,
+            jql,
+            plain,
+            limit,
+        }) => {
             let (cfg, client) = connect()?;
             let project = cfg.project_key(sel);
-            let query = match (jql, jql::builtin(&list, &project), cfg.saved_queries.get(&list)) {
+            let query = match (
+                jql,
+                jql::builtin(&list, &project),
+                cfg.saved_queries.get(&list),
+            ) {
                 (Some(q), _, _) => q,
                 (None, Some(spec), _) => spec.jql,
                 (None, None, Some(saved)) => jql::expand(saved, &project),
-                (None, None, None) => bail!("unknown list {list:?}; try one of: {}", jql::BUILTIN.join(", ")),
+                (None, None, None) => bail!(
+                    "unknown list {list:?}; try one of: {}",
+                    jql::BUILTIN.join(", ")
+                ),
             };
             let issues = collect(&client, &query, limit)?;
             print_issues(&issues, plain);
@@ -98,7 +114,11 @@ fn run(cli: Cli) -> Result<()> {
             let (cfg, _) = load()?;
             let url = match key {
                 Some(k) => cfg.browse_url(&k.to_uppercase()),
-                None => format!("{}/browse/{}", cfg.server.trim_end_matches('/'), cfg.project_key(sel)),
+                None => format!(
+                    "{}/browse/{}",
+                    cfg.server.trim_end_matches('/'),
+                    cfg.project_key(sel)
+                ),
             };
             open::that(&url).with_context(|| format!("opening {url}"))?;
             println!("{url}");
@@ -164,7 +184,10 @@ fn load() -> Result<(Config, std::path::PathBuf)> {
 fn connect() -> Result<(Config, Client)> {
     let (cfg, _) = load()?;
     if !cfg.is_cloud() {
-        bail!("installation {:?} is not supported yet: rjira currently works with Jira Cloud only", cfg.installation);
+        bail!(
+            "installation {:?} is not supported yet: rjira currently works with Jira Cloud only",
+            cfg.installation
+        );
     }
     let token = auth::find(&cfg).context("no API token: export RJIRA_API_TOKEN=... (create one at https://id.atlassian.com/manage-profile/security/api-tokens)")?;
     let client = Client::new(&cfg.server, &cfg.login, &token.value);
@@ -189,7 +212,14 @@ fn collect(client: &Client, query: &str, limit: u32) -> Result<Vec<Issue>> {
 fn print_issues(issues: &[Issue], plain: bool) {
     if plain {
         for i in issues {
-            println!("{}\t{}\t{}\t{}\t{}", i.key, i.kind(), i.status(), i.assignee(), i.fields.summary);
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                i.key,
+                i.kind(),
+                i.status(),
+                i.assignee(),
+                i.fields.summary
+            );
         }
         return;
     }
@@ -197,16 +227,34 @@ fn print_issues(issues: &[Issue], plain: bool) {
         println!("no issues");
         return;
     }
-    let w = |f: &dyn Fn(&Issue) -> usize, min: usize| issues.iter().map(f).max().unwrap_or(0).max(min);
-    let (kw, sw, aw) = (w(&|i| i.key.len(), 3), w(&|i| i.status().chars().count(), 6).min(20), w(&|i| i.assignee().chars().count(), 8).min(20));
-    println!("{:kw$}  {:sw$}  {:aw$}  SUMMARY", "KEY", "STATUS", "ASSIGNEE");
+    let w =
+        |f: &dyn Fn(&Issue) -> usize, min: usize| issues.iter().map(f).max().unwrap_or(0).max(min);
+    let (kw, sw, aw) = (
+        w(&|i| i.key.len(), 3),
+        w(&|i| i.status().chars().count(), 6).min(20),
+        w(&|i| i.assignee().chars().count(), 8).min(20),
+    );
+    println!(
+        "{:kw$}  {:sw$}  {:aw$}  SUMMARY",
+        "KEY", "STATUS", "ASSIGNEE"
+    );
     for i in issues {
-        println!("{:kw$}  {:sw$}  {:aw$}  {}", i.key, clip(i.status(), sw), clip(i.assignee(), aw), i.fields.summary);
+        println!(
+            "{:kw$}  {:sw$}  {:aw$}  {}",
+            i.key,
+            clip(i.status(), sw),
+            clip(i.assignee(), aw),
+            i.fields.summary
+        );
     }
 }
 
 fn clip(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_owned() } else { s.chars().take(n.saturating_sub(1)).chain(['…']).collect() }
+    if s.chars().count() <= n {
+        s.to_owned()
+    } else {
+        s.chars().take(n.saturating_sub(1)).chain(['…']).collect()
+    }
 }
 
 fn print_issue(cfg: &Config, i: &Issue) {
@@ -217,7 +265,10 @@ fn print_issue(cfg: &Config, i: &Issue) {
     row("Type", i.kind());
     row("Priority", i.priority());
     row("Assignee", i.assignee());
-    row("Reporter", f.reporter.as_ref().map_or("", |u| u.display_name.as_str()));
+    row(
+        "Reporter",
+        f.reporter.as_ref().map_or("", |u| u.display_name.as_str()),
+    );
     row("Labels", &f.labels.join(", "));
     row("Updated", f.updated.as_deref().unwrap_or(""));
     if let Some(d) = &f.description {
@@ -226,33 +277,59 @@ fn print_issue(cfg: &Config, i: &Issue) {
     if let Some(c) = &f.comment {
         println!("\n--- Comments ({}) ---", c.total);
         for cm in &c.comments {
-            println!("\n{} · {}", cm.author.as_ref().map_or("?", |u| u.display_name.as_str()), cm.created);
+            println!(
+                "\n{} · {}",
+                cm.author.as_ref().map_or("?", |u| u.display_name.as_str()),
+                cm.created
+            );
             println!("{}", adf::to_lines(&cm.body).join("\n"));
         }
     }
 }
 
 fn prompt(label: &str, default: &str) -> Result<String> {
-    if default.is_empty() { print!("{label}: ") } else { print!("{label} [{default}]: ") }
+    if default.is_empty() {
+        print!("{label}: ")
+    } else {
+        print!("{label} [{default}]: ")
+    }
     std::io::stdout().flush()?;
     let mut s = String::new();
     std::io::stdin().lock().read_line(&mut s)?;
     let s = s.trim();
-    Ok(if s.is_empty() { default.to_owned() } else { s.to_owned() })
+    Ok(if s.is_empty() {
+        default.to_owned()
+    } else {
+        s.to_owned()
+    })
 }
 
 fn init() -> Result<()> {
-    let existing = config::read_path().ok().filter(|p| p.exists()).and_then(|p| Config::load(&p).ok()).unwrap_or_default();
+    let existing = config::read_path()
+        .ok()
+        .filter(|p| p.exists())
+        .and_then(|p| Config::load(&p).ok())
+        .unwrap_or_default();
     let mut cfg = existing.clone();
-    cfg.server = prompt("Jira site URL (https://<site>.atlassian.net)", &existing.server)?.trim_end_matches('/').to_owned();
+    cfg.server = prompt(
+        "Jira site URL (https://<site>.atlassian.net)",
+        &existing.server,
+    )?
+    .trim_end_matches('/')
+    .to_owned();
     cfg.login = prompt("Atlassian account email", &existing.login)?;
     cfg.installation = "Cloud".into();
     let Some(token) = auth::find(&cfg) else {
-        bail!("no API token found. Create one at https://id.atlassian.com/manage-profile/security/api-tokens, then `export RJIRA_API_TOKEN=...` (in your shell profile) and rerun 'rjira init'");
+        bail!(
+            "no API token found. Create one at https://id.atlassian.com/manage-profile/security/api-tokens, then `export RJIRA_API_TOKEN=...` (in your shell profile) and rerun 'rjira init'"
+        );
     };
     let client = Client::new(&cfg.server, &cfg.login, &token.value);
     let me = client.myself().context("signing in failed")?;
-    println!("signed in as {} (token from {})", me.display_name, token.source);
+    println!(
+        "signed in as {} (token from {})",
+        me.display_name, token.source
+    );
     let key = prompt("Default project key", &existing.project_key(None))?.to_uppercase();
     if !key.is_empty() {
         let name = key.to_lowercase();
@@ -272,13 +349,25 @@ fn doctor(sel: Option<&str>) -> bool {
         println!("        {:<10} fix: {fix}", "");
         false
     };
-    let Ok(path) = config::read_path() else { return fail("config", "cannot resolve the config path", "set HOME") };
+    let Ok(path) = config::read_path() else {
+        return fail("config", "cannot resolve the config path", "set HOME");
+    };
     if !path.exists() {
-        return fail("config", &format!("not found at {}", path.display()), "run 'rjira init'");
+        return fail(
+            "config",
+            &format!("not found at {}", path.display()),
+            "run 'rjira init'",
+        );
     }
     let cfg = match Config::load(&path) {
         Ok(c) => c,
-        Err(e) => return fail("config", &format!("{e:#}"), "fix the YAML or rerun 'rjira init'"),
+        Err(e) => {
+            return fail(
+                "config",
+                &format!("{e:#}"),
+                "fix the YAML or rerun 'rjira init'",
+            );
+        }
     };
     ok("config", &path.display().to_string());
     if cfg.server.is_empty() {
@@ -286,28 +375,61 @@ fn doctor(sel: Option<&str>) -> bool {
     }
     ok("server", &cfg.server);
     if !cfg.is_cloud() {
-        return fail("cloud", &format!("installation is {:?}", cfg.installation), "rjira supports Jira Cloud only for now");
+        return fail(
+            "cloud",
+            &format!("installation is {:?}", cfg.installation),
+            "rjira supports Jira Cloud only for now",
+        );
     }
     let Some(token) = auth::find(&cfg) else {
-        return fail("token", "no API token found", "export RJIRA_API_TOKEN=..., add it to ~/.netrc, or store it in the OS keyring (service rjira)");
+        return fail(
+            "token",
+            "no API token found",
+            "export RJIRA_API_TOKEN=..., add it to ~/.netrc, or store it in the OS keyring (service rjira)",
+        );
     };
     ok("token", &format!("from {}", token.source));
     let client = Client::new(&cfg.server, &cfg.login, &token.value);
     match client.server_info() {
-        Ok(info) => ok("reachable", &format!("Jira {} ({})", info.version, info.deployment_type)),
-        Err(e) => return fail("reachable", &format!("{e:#}"), "check the URL, VPN or proxy"),
+        Ok(info) => ok(
+            "reachable",
+            &format!("Jira {} ({})", info.version, info.deployment_type),
+        ),
+        Err(e) => {
+            return fail(
+                "reachable",
+                &format!("{e:#}"),
+                "check the URL, VPN or proxy",
+            );
+        }
     }
     match client.myself() {
         Ok(me) => ok("auth", &format!("signed in as {}", me.display_name)),
-        Err(e) => return fail("auth", &format!("{e:#}"), "login must be your Atlassian email; create a new API token if it expired"),
+        Err(e) => {
+            return fail(
+                "auth",
+                &format!("{e:#}"),
+                "login must be your Atlassian email; create a new API token if it expired",
+            );
+        }
     }
     let key = cfg.project_key(sel);
     if key.is_empty() {
-        return fail("project", "no project selected", "rerun 'rjira init' or pass -p KEY");
+        return fail(
+            "project",
+            "no project selected",
+            "rerun 'rjira init' or pass -p KEY",
+        );
     }
     match client.search(&format!("project = {}", jql::quote(&key)), None, 1) {
         Ok(_) => ok("project", &key),
-        Err(e) => return fail("project", &format!("{key}: {e:#}"), "check the key and that you can browse it"),
+        Err(e) => {
+            return fail(
+                "project",
+                &format!("{key}: {e:#}"),
+                "check the key and that you can browse it",
+            );
+        }
     }
     true
 }

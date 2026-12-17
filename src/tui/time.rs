@@ -18,7 +18,10 @@ pub fn parse(ts: &str) -> Option<i64> {
         Some(i) => {
             let sign = if tail.as_bytes()[i] == b'-' { -1 } else { 1 };
             let digits: String = tail[i + 1..].chars().filter(char::is_ascii_digit).collect();
-            let (oh, om) = (digits.get(0..2)?.parse::<i64>().ok()?, digits.get(2..4).and_then(|m| m.parse().ok()).unwrap_or(0));
+            let (oh, om) = (
+                digits.get(0..2)?.parse::<i64>().ok()?,
+                digits.get(2..4).and_then(|m| m.parse().ok()).unwrap_or(0),
+            );
             sign * (oh * 3600 + om * 60)
         }
         None => 0,
@@ -37,11 +40,15 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 pub fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 pub fn ago(ts: Option<&str>, now: i64) -> String {
-    let Some(t) = ts.and_then(parse) else { return String::new() };
+    let Some(t) = ts.and_then(parse) else {
+        return String::new();
+    };
     let s = (now - t).max(0);
     match s {
         0..60 => "now".into(),
@@ -61,7 +68,10 @@ mod tests {
     fn parses_jira_timestamps_with_offsets() {
         assert_eq!(parse("1970-01-01T00:00:00.000+0000"), Some(0));
         assert_eq!(parse("1970-01-01T05:30:00.000+0530"), Some(0));
-        assert_eq!(parse("2026-10-24T14:01:03.834+0530"), parse("2026-10-24T08:31:03.000Z"));
+        assert_eq!(
+            parse("2026-10-24T14:01:03.834+0530"),
+            parse("2026-10-24T08:31:03.000Z")
+        );
         assert_eq!(parse("garbage"), None);
     }
 

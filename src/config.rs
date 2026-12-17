@@ -75,7 +75,9 @@ fn config_home() -> Result<PathBuf> {
         return Ok(PathBuf::from(x));
     }
     // ~/.config on every OS, matching jt (not ~/Library/Application Support).
-    Ok(dirs::home_dir().context("no home directory")?.join(".config"))
+    Ok(dirs::home_dir()
+        .context("no home directory")?
+        .join(".config"))
 }
 
 /// Where rjira writes its config.
@@ -98,7 +100,8 @@ pub fn read_path() -> Result<PathBuf> {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         serde_yaml_ng::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
@@ -130,10 +133,18 @@ impl Config {
     /// The active project key: -p/RJIRA_PROJECT, then current_project, then
     /// the top-level project.
     pub fn project_key(&self, selector: Option<&str>) -> String {
-        if let Some(s) = selector.map(str::to_owned).or_else(|| env("PROJECT")).filter(|s| !s.is_empty()) {
+        if let Some(s) = selector
+            .map(str::to_owned)
+            .or_else(|| env("PROJECT"))
+            .filter(|s| !s.is_empty())
+        {
             return self.resolve_project(&s);
         }
-        if let Some(p) = self.projects.get(&self.current_project).filter(|p| !p.project.key.is_empty()) {
+        if let Some(p) = self
+            .projects
+            .get(&self.current_project)
+            .filter(|p| !p.project.key.is_empty())
+        {
             return p.project.key.clone();
         }
         self.project.key.clone()
@@ -174,16 +185,27 @@ tui: {start: mine, watch_interval: 5m}
         assert!(c.is_cloud());
         assert_eq!(c.project_key(None), "DATA");
         assert_eq!(c.project_key(Some("ops")), "OPS");
-        assert_eq!(c.project_key(Some("misc")), "MISC", "an unsaved selector is used as a key");
-        assert_eq!(c.saved_queries["blocked"], "project = {project} AND status = Blocked");
+        assert_eq!(
+            c.project_key(Some("misc")),
+            "MISC",
+            "an unsaved selector is used as a key"
+        );
+        assert_eq!(
+            c.saved_queries["blocked"],
+            "project = {project} AND status = Blocked"
+        );
         assert_eq!(c.tui.start, "mine");
-        assert_eq!(c.browse_url("DATA-1"), "https://example.atlassian.net/browse/DATA-1");
+        assert_eq!(
+            c.browse_url("DATA-1"),
+            "https://example.atlassian.net/browse/DATA-1"
+        );
     }
 
     #[test]
     fn round_trip_keeps_projects_and_board() {
         let c: Config = serde_yaml_ng::from_str(JT).unwrap();
-        let again: Config = serde_yaml_ng::from_str(&serde_yaml_ng::to_string(&c).unwrap()).unwrap();
+        let again: Config =
+            serde_yaml_ng::from_str(&serde_yaml_ng::to_string(&c).unwrap()).unwrap();
         assert_eq!(again.projects["data"].project.key, "DATA");
         assert_eq!(again.projects["data"].board["id"].as_i64(), Some(142));
     }

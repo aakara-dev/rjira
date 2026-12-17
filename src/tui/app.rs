@@ -28,9 +28,14 @@ impl ListView {
             .filter(|&i| {
                 let is = &self.issues[i];
                 f.is_empty()
-                    || [is.key.as_str(), is.fields.summary.as_str(), is.status(), is.assignee()]
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(&f))
+                    || [
+                        is.key.as_str(),
+                        is.fields.summary.as_str(),
+                        is.status(),
+                        is.assignee(),
+                    ]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&f))
             })
             .collect()
     }
@@ -90,7 +95,11 @@ pub struct Picker {
 impl Picker {
     pub fn shown(&self) -> Vec<&PickItem> {
         let q = self.query.to_lowercase();
-        let local = |it: &&PickItem| q.is_empty() || it.label.to_lowercase().contains(&q) || it.detail.to_lowercase().contains(&q);
+        let local = |it: &&PickItem| {
+            q.is_empty()
+                || it.label.to_lowercase().contains(&q)
+                || it.detail.to_lowercase().contains(&q)
+        };
         let mut out: Vec<&PickItem> = self.fixed.iter().filter(local).collect();
         if self.remote.is_some() {
             out.extend(self.items.iter());
@@ -112,7 +121,11 @@ pub struct Search {
 pub enum Popup {
     Cmdline(String),
     Picker(Picker),
-    Comment { key: String, text: String, armed: bool },
+    Comment {
+        key: String,
+        text: String,
+        armed: bool,
+    },
     Search(Search),
     Help,
     Leader,
@@ -177,12 +190,16 @@ impl App {
             pending_g: false,
             page_rows: 20,
         };
-        let start = start.filter(|s| !s.is_empty()).unwrap_or_else(|| app.cfg.tui.start.clone());
+        let start = start
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| app.cfg.tui.start.clone());
         if jql::is_issue_key(&start.to_uppercase()) {
             app.replace(jql::builtin("mine", &app.project).expect("builtin"));
             app.push_detail(start.to_uppercase());
         } else {
-            let spec = jql::builtin(&start, &app.project).or_else(|| jql::builtin("mine", &app.project)).expect("builtin");
+            let spec = jql::builtin(&start, &app.project)
+                .or_else(|| jql::builtin("mine", &app.project))
+                .expect("builtin");
             app.replace(spec);
         }
         app
@@ -202,15 +219,27 @@ impl App {
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
-        self.toast = Some(Toast { text: text.into(), err: false, until: Instant::now() + Duration::from_secs(4) });
+        self.toast = Some(Toast {
+            text: text.into(),
+            err: false,
+            until: Instant::now() + Duration::from_secs(4),
+        });
     }
 
     pub fn toast_err(&mut self, text: impl Into<String>) {
-        self.toast = Some(Toast { text: text.into(), err: true, until: Instant::now() + Duration::from_secs(8) });
+        self.toast = Some(Toast {
+            text: text.into(),
+            err: true,
+            until: Instant::now() + Duration::from_secs(8),
+        });
     }
 
     pub fn tick(&mut self) {
-        if self.toast.as_ref().is_some_and(|t| Instant::now() >= t.until) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| Instant::now() >= t.until)
+        {
             self.toast = None;
         }
     }
@@ -219,8 +248,23 @@ impl App {
 
     fn new_list(&mut self, spec: ListSpec) -> ListView {
         let id = self.id();
-        self.jobs.push(Job::Search { list: id, jql: spec.jql.clone(), token: None });
-        ListView { id, spec, issues: Vec::new(), cursor: 0, offset: 0, loading: true, next: None, error: None, filter: String::new(), filtering: false }
+        self.jobs.push(Job::Search {
+            list: id,
+            jql: spec.jql.clone(),
+            token: None,
+        });
+        ListView {
+            id,
+            spec,
+            issues: Vec::new(),
+            cursor: 0,
+            offset: 0,
+            loading: true,
+            next: None,
+            error: None,
+            filter: String::new(),
+            filtering: false,
+        }
     }
 
     /// Swaps the whole stack for a list, keeping navigation shallow (like k9s).
@@ -236,7 +280,12 @@ impl App {
 
     fn push_detail(&mut self, key: String) {
         self.jobs.push(Job::Issue { key: key.clone() });
-        self.stack.push(View::Detail(DetailView { key, issue: None, error: None, scroll: 0 }));
+        self.stack.push(View::Detail(DetailView {
+            key,
+            issue: None,
+            error: None,
+            scroll: 0,
+        }));
     }
 
     fn refresh(&mut self) {
@@ -245,7 +294,11 @@ impl App {
             match v {
                 View::List(l) => {
                     l.loading = true;
-                    jobs.push(Job::Search { list: l.id, jql: l.spec.jql.clone(), token: None });
+                    jobs.push(Job::Search {
+                        list: l.id,
+                        jql: l.spec.jql.clone(),
+                        token: None,
+                    });
                 }
                 View::Detail(d) => jobs.push(Job::Issue { key: d.key.clone() }),
             }
@@ -256,7 +309,10 @@ impl App {
     pub fn selected(&self) -> Option<Issue> {
         match self.stack.last()? {
             View::List(l) => l.selected().cloned(),
-            View::Detail(d) => Some(d.issue.as_deref().cloned().unwrap_or_else(|| Issue { key: d.key.clone(), ..Default::default() })),
+            View::Detail(d) => Some(d.issue.as_deref().cloned().unwrap_or_else(|| Issue {
+                key: d.key.clone(),
+                ..Default::default()
+            })),
         }
     }
 
@@ -277,7 +333,11 @@ impl App {
                     l.loading = false;
                     match page {
                         Ok(p) => {
-                            l.next = if p.has_more() { p.next_page_token.clone() } else { None };
+                            l.next = if p.has_more() {
+                                p.next_page_token.clone()
+                            } else {
+                                None
+                            };
                             if append {
                                 l.issues.extend(p.issues);
                             } else {
@@ -328,7 +388,9 @@ impl App {
                 Err(e) => self.toast_err(format!("cannot load your account: {e}")),
             },
             Msg::Transitions { key, list } => {
-                let Some(Popup::Picker(p)) = &mut self.popup else { return };
+                let Some(Popup::Picker(p)) = &mut self.popup else {
+                    return;
+                };
                 if p.kind != (PickKind::Transition { key }) {
                     return;
                 }
@@ -351,7 +413,9 @@ impl App {
                 }
             }
             Msg::Users { seq, users } => {
-                let Some(Popup::Picker(p)) = &mut self.popup else { return };
+                let Some(Popup::Picker(p)) = &mut self.popup else {
+                    return;
+                };
                 if p.seq != seq {
                     return; // a newer query is in flight
                 }
@@ -360,7 +424,11 @@ impl App {
                     Ok(us) => {
                         p.items = us
                             .into_iter()
-                            .map(|u| PickItem { detail: u.email_address.clone().unwrap_or_default(), label: u.display_name, value: u.account_id })
+                            .map(|u| PickItem {
+                                detail: u.email_address.clone().unwrap_or_default(),
+                                label: u.display_name,
+                                value: u.account_id,
+                            })
                             .collect();
                         p.cursor = 0;
                     }
@@ -368,7 +436,9 @@ impl App {
                 }
             }
             Msg::QuickSearch { seq, issues } => {
-                let Some(Popup::Search(s)) = &mut self.popup else { return };
+                let Some(Popup::Search(s)) = &mut self.popup else {
+                    return;
+                };
                 if s.seq != seq {
                     return;
                 }
@@ -524,11 +594,19 @@ impl App {
                     && let Some(t) = l.next.clone()
                 {
                     l.loading = true;
-                    fetch = Some(Job::Search { list: l.id, jql: l.spec.jql.clone(), token: Some(t) });
+                    fetch = Some(Job::Search {
+                        list: l.id,
+                        jql: l.spec.jql.clone(),
+                        token: Some(t),
+                    });
                 }
             }
             Some(View::Detail(d)) => {
-                let step = if delta.abs() > rows as i64 * 4 { delta.signum() * 10_000 } else { delta };
+                let step = if delta.abs() > rows as i64 * 4 {
+                    delta.signum() * 10_000
+                } else {
+                    delta
+                };
                 d.scroll = (d.scroll as i64 + step).clamp(0, u16::MAX as i64) as u16;
             }
             None => {}
@@ -556,16 +634,32 @@ impl App {
                     seq: 0,
                 }));
             }
-            'c' => self.popup = Some(Popup::Comment { key, text: String::new(), armed: false }),
+            'c' => {
+                self.popup = Some(Popup::Comment {
+                    key,
+                    text: String::new(),
+                    armed: false,
+                })
+            }
             'a' => {
                 let mut fixed = Vec::new();
                 if let Some(me) = &self.me {
-                    fixed.push(PickItem { label: "me".into(), detail: me.display_name.clone(), value: me.account_id.clone() });
+                    fixed.push(PickItem {
+                        label: "me".into(),
+                        detail: me.display_name.clone(),
+                        value: me.account_id.clone(),
+                    });
                 }
-                fixed.push(PickItem { label: "unassigned".into(), detail: "remove the assignee".into(), value: String::new() });
+                fixed.push(PickItem {
+                    label: "unassigned".into(),
+                    detail: "remove the assignee".into(),
+                    value: String::new(),
+                });
                 self.popup = Some(Popup::Picker(Picker {
                     title: format!("assign {key} (type a name)"),
-                    remote: Some(Remote::Assignable { project: Self::project_of(&key) }),
+                    remote: Some(Remote::Assignable {
+                        project: Self::project_of(&key),
+                    }),
                     kind: PickKind::Assign { key },
                     items: Vec::new(),
                     fixed,
@@ -578,7 +672,11 @@ impl App {
             'A' => match &self.me {
                 Some(me) => {
                     let account = Some(me.account_id.clone());
-                    self.jobs.push(Job::Assign { key, account, label: "me".into() });
+                    self.jobs.push(Job::Assign {
+                        key,
+                        account,
+                        label: "me".into(),
+                    });
                 }
                 None => self.toast_err("your account is still loading; try again"),
             },
@@ -619,7 +717,11 @@ impl App {
             .projects
             .iter()
             .filter(|(_, p)| !p.project.key.is_empty())
-            .map(|(name, p)| PickItem { label: name.clone(), detail: p.project.key.clone(), value: p.project.key.clone() })
+            .map(|(name, p)| PickItem {
+                label: name.clone(),
+                detail: p.project.key.clone(),
+                value: p.project.key.clone(),
+            })
             .collect();
         if items.is_empty() {
             return self.toast("no saved projects: use :project KEY");
@@ -640,7 +742,9 @@ impl App {
     fn switch_project(&mut self, key: String) {
         self.project = key.to_uppercase();
         let name = match self.stack.first() {
-            Some(View::List(l)) if jql::BUILTIN.contains(&l.spec.name.as_str()) => l.spec.name.clone(),
+            Some(View::List(l)) if jql::BUILTIN.contains(&l.spec.name.as_str()) => {
+                l.spec.name.clone()
+            }
             _ => "issues".into(),
         };
         let spec = jql::builtin(&name, &self.project).expect("builtin");
@@ -651,9 +755,13 @@ impl App {
     /// Re-queries a remote picker after its query changed.
     fn picker_changed(&mut self) {
         let next = self.id();
-        let Some(Popup::Picker(p)) = &mut self.popup else { return };
+        let Some(Popup::Picker(p)) = &mut self.popup else {
+            return;
+        };
         p.cursor = 0;
-        let Some(remote) = p.remote.clone() else { return };
+        let Some(remote) = p.remote.clone() else {
+            return;
+        };
         if p.query.trim().chars().count() < 2 {
             p.items.clear();
             p.loading = false;
@@ -663,20 +771,32 @@ impl App {
         p.loading = true;
         let query = p.query.trim().to_owned();
         self.jobs.push(match remote {
-            Remote::Assignable { project } => Job::AssignableUsers { seq: next, project, query },
+            Remote::Assignable { project } => Job::AssignableUsers {
+                seq: next,
+                project,
+                query,
+            },
             Remote::Users => Job::FindUsers { seq: next, query },
         });
     }
 
     fn open_search(&mut self, input: String) {
-        self.popup = Some(Popup::Search(Search { input, results: Vec::new(), cursor: 0, seq: 0, loading: false }));
+        self.popup = Some(Popup::Search(Search {
+            input,
+            results: Vec::new(),
+            cursor: 0,
+            seq: 0,
+            loading: false,
+        }));
         self.search_changed();
     }
 
     fn search_changed(&mut self) {
         let next = self.id();
         let project = self.project.clone();
-        let Some(Popup::Search(s)) = &mut self.popup else { return };
+        let Some(Popup::Search(s)) = &mut self.popup else {
+            return;
+        };
         s.cursor = 0;
         let text = s.input.trim();
         // Only plain text searches live; the prefixed modes act on enter.
@@ -687,7 +807,10 @@ impl App {
         }
         s.seq = next;
         s.loading = true;
-        self.jobs.push(Job::QuickSearch { seq: next, jql: jql::text_search(&project, text) });
+        self.jobs.push(Job::QuickSearch {
+            seq: next,
+            jql: jql::text_search(&project, text),
+        });
     }
 
     fn popup_key(&mut self, popup: Popup, k: KeyEvent) {
@@ -714,11 +837,19 @@ impl App {
                 }
                 _ => self.popup = Some(Popup::Cmdline(line)),
             },
-            Popup::Comment { key, mut text, armed } => {
+            Popup::Comment {
+                key,
+                mut text,
+                armed,
+            } => {
                 if ctrl(&k, 's') {
                     if text.trim().is_empty() {
                         self.toast_err("empty comment");
-                        self.popup = Some(Popup::Comment { key, text, armed: false });
+                        self.popup = Some(Popup::Comment {
+                            key,
+                            text,
+                            armed: false,
+                        });
                     } else {
                         self.toast(format!("sending comment to {key}…"));
                         self.jobs.push(Job::Comment { key, text });
@@ -731,19 +862,35 @@ impl App {
                     KeyCode::Esc if text.trim().is_empty() || armed => {}
                     KeyCode::Esc => {
                         self.toast("esc again to discard · ctrl+s to send");
-                        self.popup = Some(Popup::Comment { key, text, armed: true });
+                        self.popup = Some(Popup::Comment {
+                            key,
+                            text,
+                            armed: true,
+                        });
                     }
                     KeyCode::Enter => {
                         text.push('\n');
-                        self.popup = Some(Popup::Comment { key, text, armed: false });
+                        self.popup = Some(Popup::Comment {
+                            key,
+                            text,
+                            armed: false,
+                        });
                     }
                     KeyCode::Backspace => {
                         text.pop();
-                        self.popup = Some(Popup::Comment { key, text, armed: false });
+                        self.popup = Some(Popup::Comment {
+                            key,
+                            text,
+                            armed: false,
+                        });
                     }
                     KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
                         text.push(c);
-                        self.popup = Some(Popup::Comment { key, text, armed: false });
+                        self.popup = Some(Popup::Comment {
+                            key,
+                            text,
+                            armed: false,
+                        });
                     }
                     _ => self.popup = Some(Popup::Comment { key, text, armed }),
                 }
@@ -785,7 +932,11 @@ impl App {
                 }
                 if ctrl(&k, 'q') && !s.input.trim().is_empty() {
                     let text = s.input.trim().to_owned();
-                    return self.push_list(ListSpec::new("search", format!("Search: {text}"), jql::text_search(&self.project, &text)));
+                    return self.push_list(ListSpec::new(
+                        "search",
+                        format!("Search: {text}"),
+                        jql::text_search(&self.project, &text),
+                    ));
                 }
                 match k.code {
                     KeyCode::Esc => {}
@@ -817,7 +968,11 @@ impl App {
     fn search_enter(&mut self, input: &str, selected: Option<String>) {
         if let Some(rest) = input.strip_prefix('#') {
             let rest = rest.trim().to_uppercase();
-            let key = if rest.chars().all(|c| c.is_ascii_digit()) { format!("{}-{rest}", self.project) } else { rest };
+            let key = if rest.chars().all(|c| c.is_ascii_digit()) {
+                format!("{}-{rest}", self.project)
+            } else {
+                rest
+            };
             if jql::is_issue_key(&key) {
                 self.push_detail(key);
             } else {
@@ -838,11 +993,23 @@ impl App {
         match kind {
             PickKind::Transition { key } => {
                 self.toast(format!("moving {key}…"));
-                self.jobs.push(Job::Transition { key, id: it.value, name: it.label });
+                self.jobs.push(Job::Transition {
+                    key,
+                    id: it.value,
+                    name: it.label,
+                });
             }
             PickKind::Assign { key } => {
-                let (account, label) = if it.value.is_empty() { (None, "nobody".into()) } else { (Some(it.value), it.label) };
-                self.jobs.push(Job::Assign { key, account, label });
+                let (account, label) = if it.value.is_empty() {
+                    (None, "nobody".into())
+                } else {
+                    (Some(it.value), it.label)
+                };
+                self.jobs.push(Job::Assign {
+                    key,
+                    account,
+                    label,
+                });
             }
             PickKind::User => self.replace(jql::user_list(&it.value, &it.label)),
             PickKind::Project => self.switch_project(it.value),
@@ -852,7 +1019,9 @@ impl App {
     /// Runs a ":" command line.
     pub fn exec(&mut self, line: &str) {
         let line = line.trim().trim_start_matches(':');
-        let (name, arg) = line.split_once(' ').map_or((line, ""), |(n, a)| (n, a.trim()));
+        let (name, arg) = line
+            .split_once(' ')
+            .map_or((line, ""), |(n, a)| (n, a.trim()));
         match name {
             "" => {}
             "q" | "quit" | "q!" => self.quit = true,
@@ -868,7 +1037,8 @@ impl App {
                 }
             }
             "open" if jql::is_issue_key(&arg.to_uppercase()) => {
-                self.effects.push(Effect::Open(self.cfg.browse_url(&arg.to_uppercase())));
+                self.effects
+                    .push(Effect::Open(self.cfg.browse_url(&arg.to_uppercase())));
             }
             "query" | "jql" => {
                 if arg.is_empty() {
