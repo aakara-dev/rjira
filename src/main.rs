@@ -201,8 +201,12 @@ enum SprintCmd {
 
 #[derive(Subcommand)]
 enum ProjectCmd {
-    /// Projects you can see on the site
-    List,
+    /// Your projects (my_projects in the config); --all lists every
+    /// project you can see on the site
+    List {
+        #[arg(long)]
+        all: bool,
+    },
     /// Make a saved project name or key the default
     Use { project: String },
 }
@@ -503,8 +507,15 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Some(Cmd::Project(ProjectCmd::List)) => {
-            let (_, client) = connect()?;
+        Some(Cmd::Project(ProjectCmd::List { all })) => {
+            let (cfg, client) = connect()?;
+            let scope = cfg.scope();
+            if !all && !scope.is_empty() {
+                for k in scope {
+                    println!("{k}");
+                }
+                return Ok(());
+            }
             for p in client.projects()? {
                 println!("{}\t{}", p.key, p.name);
             }
@@ -655,7 +666,7 @@ fn load() -> Result<(Config, std::path::PathBuf)> {
 fn connect() -> Result<(Config, Client)> {
     let (cfg, _) = load()?;
     let token = auth::find(&cfg).with_context(|| no_token_hint(&cfg))?;
-    let client = client_for(&cfg, &token.value);
+    let client = client_for(&cfg, &token.value).with_scope(cfg.scope());
     Ok((cfg, client))
 }
 
@@ -960,6 +971,12 @@ fn doctor(sel: Option<&str>) -> bool {
                 },
             );
         }
+    }
+    let scope = cfg.scope();
+    if scope.is_empty() {
+        ok("scope", "all projects (set my_projects to limit searches)");
+    } else {
+        ok("scope", &scope.join(", "));
     }
     let key = cfg.project_key(sel);
     if key.is_empty() {

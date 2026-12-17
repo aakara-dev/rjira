@@ -33,6 +33,11 @@ pub struct Config {
     pub board: serde_yaml_ng::Value,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub saved_queries: BTreeMap<String, String>,
+    /// Project keys (or saved project names) to work in. When set, the
+    /// project picker offers only these and every search is limited to
+    /// them, so a site with thousands of projects is never listed or scanned.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub my_projects: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub theme: String,
     pub tui: TuiConfig,
@@ -209,6 +214,18 @@ impl Config {
             })
     }
 
+    /// `my_projects` as project keys, in order and without duplicates.
+    pub fn scope(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for s in &self.my_projects {
+            let k = self.resolve_project(s.trim());
+            if !k.is_empty() && !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        out
+    }
+
     pub fn browse_url(&self, key: &str) -> String {
         format!("{}/browse/{key}", self.server.trim_end_matches('/'))
     }
@@ -264,6 +281,14 @@ tui: {start: mine, watch_interval: 5m}
             c.browse_url("DATA-1"),
             "https://example.atlassian.net/browse/DATA-1"
         );
+    }
+
+    #[test]
+    fn scope_resolves_saved_names_and_dedups() {
+        let mut c: Config = serde_yaml_ng::from_str(JT).unwrap();
+        assert!(c.scope().is_empty());
+        c.my_projects = vec!["data".into(), "fin".into(), "DATA".into()];
+        assert_eq!(c.scope(), ["DATA", "FIN"]);
     }
 
     #[test]

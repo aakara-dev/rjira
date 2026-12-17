@@ -786,7 +786,7 @@ impl App {
 
     /// ctrl+p: saved projects at once, then every project the account can see.
     pub(super) fn project_picker(&mut self) {
-        let fixed: Vec<PickItem> = self
+        let mut fixed: Vec<PickItem> = self
             .cfg
             .projects
             .iter()
@@ -795,6 +795,20 @@ impl App {
                 PickItem::new(&p.project.key, format!("saved as {name}"), &p.project.key)
             })
             .collect();
+        // With my_projects set, offer only those and never list the site.
+        let scope = self.cfg.scope();
+        if !scope.is_empty() {
+            fixed.retain(|f| scope.contains(&f.value));
+            for k in &scope {
+                if !fixed.iter().any(|f| &f.value == k) {
+                    fixed.push(PickItem::new(k, "my_projects", k));
+                }
+            }
+            let mut p = Picker::new("switch project", PickKind::Project);
+            p.fixed = fixed;
+            self.popup = Some(Popup::Picker(p));
+            return;
+        }
         let mut p = Picker::new("switch project", PickKind::Project).loading();
         p.fixed = fixed;
         self.popup = Some(Popup::Picker(p));

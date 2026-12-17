@@ -35,6 +35,8 @@ pub struct Client {
     base: String,
     auth: String,
     flavor: Flavor,
+    /// Project keys every search is limited to (empty: no limit).
+    scope: Vec<String>,
     retry_base: Duration,
 }
 
@@ -98,8 +100,15 @@ impl Client {
             base: server.trim_end_matches('/').to_owned(),
             auth,
             flavor,
+            scope: Vec::new(),
             retry_base: Duration::from_millis(500),
         }
+    }
+
+    /// Limits every JQL search to these projects (see `jql::scoped`).
+    pub fn with_scope(mut self, keys: Vec<String>) -> Self {
+        self.scope = keys;
+        self
     }
 
     pub fn is_cloud(&self) -> bool {
@@ -233,6 +242,8 @@ impl Client {
         page_token: Option<&str>,
         max: u32,
     ) -> Result<SearchPage> {
+        let jql = super::jql::scoped(jql, &self.scope);
+        let jql = jql.as_str();
         let max = max.to_string();
         let mut q = vec![
             ("jql", jql),

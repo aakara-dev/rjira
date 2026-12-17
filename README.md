@@ -191,6 +191,7 @@ current_project: data
 projects:
   data: {project: {key: DATA}, board: {id: 42}}   # board: for sprints (m)
   ops:  {project: {key: OPS}}
+my_projects: [DATA, OPS]      # optional: picker and every search use only these
 saved_queries:                # :query NAME and *name in search
   blocked: project = {project} AND status = Blocked
 theme: tokyonight              # catppuccin, gruvbox, nord
@@ -201,6 +202,12 @@ tui:
 ```
 
 The token never goes in this file.
+
+`my_projects` is for sites with many projects. When it is set, the project
+picker (ctrl+p) lists only these projects and never asks Jira for the full
+list. Every search (mine, watching, recent, home, text search, your own JQL)
+is limited to `project in (...)` of them, unless the query already names a
+project. `rjira project list --all` still lists every project you can see.
 
 For **Jira Data Center / Server**, set `installation: Local` (any value other
 than `Cloud` works) and choose the auth:

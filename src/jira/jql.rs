@@ -180,6 +180,47 @@ pub fn text_search(project: &str, text: &str) -> String {
     )
 }
 
+/// Limits a query to the given projects unless it already names a project:
+/// `project in ("A", "B") AND (<query>) ORDER BY ...`.
+pub fn scoped(jql: &str, keys: &[String]) -> String {
+    if keys.is_empty() || mentions_project(jql) {
+        return jql.to_owned();
+    }
+    let upper = jql.to_uppercase();
+    let (filter, order) = match upper.rfind("ORDER BY") {
+        Some(i) => (jql[..i].trim(), jql[i..].trim()),
+        None => (jql.trim(), ""),
+    };
+    let list = keys.iter().map(|k| quote(k)).collect::<Vec<_>>().join(", ");
+    let mut out = format!("project in ({list})");
+    if !filter.is_empty() {
+        out.push_str(&format!(" AND ({filter})"));
+    }
+    if !order.is_empty() {
+        out.push(' ');
+        out.push_str(order);
+    }
+    out
+}
+
+/// True when the query has a `project` clause (outside of quoted text).
+fn mentions_project(jql: &str) -> bool {
+    let mut plain = String::new();
+    let mut in_quote = false;
+    let mut prev = ' ';
+    for c in jql.chars() {
+        if c == '"' && prev != '\\' {
+            in_quote = !in_quote;
+        } else if !in_quote {
+            plain.push(c.to_ascii_lowercase());
+        }
+        prev = c;
+    }
+    plain
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w == "project")
+}
+
 /// Substitutes {project} and {me} in saved queries.
 pub fn expand(jql: &str, project: &str) -> String {
     jql.replace("{{project}}", project)
@@ -214,6 +255,30 @@ mod tests {
             "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
         );
         assert!(builtin("nope", "DATA").is_none());
+    }
+
+    #[test]
+    fn scoping_limits_to_my_projects() {
+        let keys = vec!["DATA".to_owned(), "OPS".to_owned()];
+        assert_eq!(
+            scoped("assignee = currentUser() ORDER BY updated DESC", &keys),
+            r#"project in ("DATA", "OPS") AND (assignee = currentUser()) ORDER BY updated DESC"#
+        );
+        assert_eq!(
+            scoped("a = 1 OR b = 2", &keys),
+            r#"project in ("DATA", "OPS") AND (a = 1 OR b = 2)"#
+        );
+        assert_eq!(
+            scoped("ORDER BY created", &keys),
+            r#"project in ("DATA", "OPS") ORDER BY created"#
+        );
+        // A query that picks its own project is left alone ...
+        let own = r#"project = "FIN" AND status = Done"#;
+        assert_eq!(scoped(own, &keys), own);
+        assert_eq!(scoped("PROJECT in (X)", &keys), "PROJECT in (X)");
+        // ... but the word inside quoted text does not count.
+        assert!(scoped(r#"text ~ "project plan""#, &keys).starts_with("project in"));
+        assert_eq!(scoped("x = 1", &[]), "x = 1");
     }
 
     #[test]

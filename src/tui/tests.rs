@@ -964,6 +964,23 @@ fn project_picker_lists_every_project_and_dash_goes_back() {
 }
 
 #[test]
+fn project_picker_with_my_projects_skips_the_site_list() {
+    let mut h = H::new(Fake::new(1));
+    h.app.cfg.my_projects = vec!["data".into(), "INFRA".into()];
+    h.ctrl('p');
+    let s = h.screen();
+    assert!(s.contains("saved as data") && s.contains("INFRA"), "{s}");
+    assert!(!s.contains("FIN team") && !s.contains("OPS"), "{s}");
+    assert!(
+        !has(&h, "projects"),
+        "the site's project list is not fetched"
+    );
+    h.typ("infra");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.project, "INFRA");
+}
+
+#[test]
 fn tab_cycles_views() {
     let mut h = H::new(Fake::new(1));
     h.key(KeyCode::Tab);
