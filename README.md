@@ -1,6 +1,6 @@
 # rjira
 
-A keyboard-driven **Jira Cloud** client for the terminal: a k9s-style UI to
+A keyboard-driven **Jira Cloud and Data Center / Server** client for the terminal: a k9s-style UI to
 browse issues, change status, comment and assign, plus a small CLI for
 scripts. One static binary, written in Rust.
 
@@ -202,6 +202,22 @@ tui:
 
 The token never goes in this file.
 
+For **Jira Data Center / Server**, set `installation: Local` (any value other
+than `Cloud` works) and choose the auth:
+
+```yaml
+server: https://jira.example.com   # your base URL, including any context path
+installation: Local
+auth_type: bearer                  # personal access token (Jira 8.14+)
+login: jdoe                        # your username; optional with bearer
+```
+
+With `auth_type: bearer`, `RJIRA_API_TOKEN` holds a personal access token
+(avatar > Profile > Personal Access Tokens). With `auth_type: basic` it holds
+the password for `login`. On Data Center rjira uses REST v2, sends comments and
+descriptions as plain text (wiki markup), and puts issues into an epic through
+the Epic Link field.
+
 ## Troubleshooting
 
 Run `rjira doctor` first. It stops at the first failed check and prints a fix.
@@ -211,7 +227,8 @@ Run `rjira doctor` first. It stops at the first failed check and prints a fix.
 | `Jira 401` | Wrong `login` (must be your Atlassian **email**) or an expired or revoked token. Create a new token. |
 | `Jira 404` on an issue you can see in the browser | The token belongs to a different account than `login`. |
 | `cannot reach` | Wrong site URL, or VPN/proxy down. |
-| `not supported yet` | `installation` isn't Cloud. rjira supports Jira Cloud only for now. |
+| `Jira 401` on Data Center | With `auth_type: bearer`, the personal access token expired or was revoked. With `basic`, check `login` (your username) and the password, or switch to a personal access token. |
+| `Jira 404` for every request on Data Center | `installation` is still `Cloud` (rjira calls `/rest/api/3`, which Data Center lacks). Set `installation: Local`. |
 | Copy does nothing over SSH | rjira falls back to OSC 52. Enable clipboard access for it in your terminal (for tmux: `set -g set-clipboard on`). |
 
 Reads are retried up to 3 times when Jira rate-limits (429) or a gateway

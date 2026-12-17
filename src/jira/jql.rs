@@ -53,13 +53,22 @@ pub const BUILTIN: &[&str] = &[
     "updated",
 ];
 
-/// Issues in an epic. Cloud links children with `parent` (jt's "Epic Link"
-/// is Data Center only).
-pub fn epic_children(key: &str) -> ListSpec {
+/// The JQL for an epic's children: Cloud links them with `parent`, Data
+/// Center with the "Epic Link" field.
+pub fn epic_clause(key: &str, cloud: bool) -> String {
+    if cloud {
+        format!("parent = {key}")
+    } else {
+        format!("\"Epic Link\" = {key}")
+    }
+}
+
+/// Issues in an epic.
+pub fn epic_children(key: &str, cloud: bool) -> ListSpec {
     ListSpec::new(
         "epic",
         format!("Epic {key}"),
-        format!("parent = {key} ORDER BY rank ASC"),
+        format!("{} ORDER BY rank ASC", epic_clause(key, cloud)),
     )
 }
 

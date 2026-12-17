@@ -1,4 +1,4 @@
-//! Jira Cloud REST v3 shapes: only the fields rjira reads.
+//! Jira REST shapes (Cloud v3 and Data Center v2): only the fields rjira reads.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -25,7 +25,7 @@ pub struct Fields {
     pub parent: Option<Box<Issue>>,
     pub created: Option<String>,
     pub updated: Option<String>,
-    /// Atlassian Document Format; rendered by `adf`.
+    /// ADF on Cloud, a wiki-markup string on Data Center; rendered by `adf`.
     pub description: Option<Value>,
     pub comment: Option<CommentPage>,
     pub watches: Option<Watches>,
@@ -98,14 +98,43 @@ pub struct Named {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(from = "RawUser")]
 pub struct User {
+    /// What the API takes to name this user: the accountId on Cloud, the
+    /// username (`name`) on Data Center.
     pub account_id: String,
     pub display_name: String,
     pub email_address: Option<String>,
-    /// "atlassian" for people; apps and bots have other values.
+    /// "atlassian" for people; apps and bots have other values. Cloud only.
     pub account_type: Option<String>,
     pub active: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawUser {
+    account_id: String,
+    name: String,
+    display_name: String,
+    email_address: Option<String>,
+    account_type: Option<String>,
+    active: Option<bool>,
+}
+
+impl From<RawUser> for User {
+    fn from(r: RawUser) -> Self {
+        User {
+            account_id: if r.account_id.is_empty() {
+                r.name
+            } else {
+                r.account_id
+            },
+            display_name: r.display_name,
+            email_address: r.email_address,
+            account_type: r.account_type,
+            active: r.active,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

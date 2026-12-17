@@ -163,7 +163,7 @@ rjira doctor
 |---|---|
 | `no API token` | `export RJIRA_API_TOKEN=...` (see §1). `JT_API_TOKEN`, `~/.netrc` and the keyring also work |
 | `Jira 401` | wrong `login` (must be your Atlassian email) or an expired token: create a new one |
-| `not supported yet` | `installation` isn't Cloud. rjira supports Jira Cloud only |
+| `Jira 404` on every call against Data Center | `installation` is `Cloud`; set `installation: Local` and `auth_type: bearer` (see README, Config) |
 | `cannot reach` | wrong site URL, or VPN/proxy is down |
 
 ## Escalate when

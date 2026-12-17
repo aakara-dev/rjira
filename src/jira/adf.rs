@@ -27,7 +27,7 @@ pub fn from_text(text: &str) -> Value {
 }
 
 /// ADF to readable text lines (markdown-like). Plain strings pass through, so
-/// a v2-style body still renders.
+/// Data Center (v2) wiki-markup bodies render as written.
 pub fn to_lines(v: &Value) -> Vec<String> {
     if let Some(s) = v.as_str() {
         return s.lines().map(str::to_owned).collect();

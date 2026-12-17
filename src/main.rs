@@ -14,7 +14,7 @@ use config::Config;
 use jira::{Client, Issue, adf, jql};
 
 #[derive(Parser)]
-#[command(name = "rjira", version, about = "Keyboard-driven Jira Cloud TUI and CLI", long_about = None)]
+#[command(name = "rjira", version, about = "Keyboard-driven Jira TUI and CLI (Cloud and Data Center)", long_about = None)]
 struct Cli {
     /// Saved project name or Jira project key (or set RJIRA_PROJECT)
     #[arg(short, long, global = true)]
@@ -381,7 +381,7 @@ fn run(cli: Cli) -> Result<()> {
                 labels,
                 description,
             };
-            let fields = commands::edit_fields(&args);
+            let fields = commands::edit_fields(&args, &client);
             if fields.as_object().is_none_or(|o| o.is_empty()) {
                 println!("{key}: nothing to change");
                 return Ok(());
@@ -654,15 +654,27 @@ fn load() -> Result<(Config, std::path::PathBuf)> {
 
 fn connect() -> Result<(Config, Client)> {
     let (cfg, _) = load()?;
-    if !cfg.is_cloud() {
-        bail!(
-            "installation {:?} is not supported yet: rjira currently works with Jira Cloud only",
-            cfg.installation
-        );
-    }
-    let token = auth::find(&cfg).context("no API token: export RJIRA_API_TOKEN=... (create one at https://id.atlassian.com/manage-profile/security/api-tokens)")?;
-    let client = Client::new(&cfg.server, &cfg.login, &token.value);
+    let token = auth::find(&cfg).with_context(|| no_token_hint(&cfg))?;
+    let client = client_for(&cfg, &token.value);
     Ok((cfg, client))
+}
+
+fn client_for(cfg: &Config, token: &str) -> Client {
+    if cfg.is_cloud() {
+        Client::new(&cfg.server, &cfg.login, token)
+    } else {
+        Client::data_center(&cfg.server, &cfg.login, token, cfg.uses_bearer())
+    }
+}
+
+fn no_token_hint(cfg: &Config) -> String {
+    if cfg.is_cloud() {
+        "no API token: export RJIRA_API_TOKEN=... (create one at https://id.atlassian.com/manage-profile/security/api-tokens)".into()
+    } else if cfg.uses_bearer() {
+        "no token: export RJIRA_API_TOKEN=<personal access token> (create one in Jira under your avatar > Profile > Personal Access Tokens)".into()
+    } else {
+        "no password: export RJIRA_API_TOKEN=<your Jira password>, or set auth_type: bearer and use a personal access token".into()
+    }
 }
 
 /// Follows page tokens until `limit` issues are collected.
@@ -812,19 +824,43 @@ fn init() -> Result<()> {
         .unwrap_or_default();
     let mut cfg = existing.clone();
     cfg.server = prompt(
-        "Jira site URL (https://<site>.atlassian.net)",
+        "Jira URL (https://<site>.atlassian.net or your Data Center URL)",
         &existing.server,
     )?
     .trim_end_matches('/')
     .to_owned();
-    cfg.login = prompt("Atlassian account email", &existing.login)?;
-    cfg.installation = "Cloud".into();
+    let default_kind = if cfg.server.contains(".atlassian.net") || existing.is_cloud() {
+        "cloud"
+    } else {
+        "datacenter"
+    };
+    let kind = prompt("Installation (cloud / datacenter)", default_kind)?.to_lowercase();
+    if kind.starts_with('c') {
+        cfg.installation = "Cloud".into();
+        cfg.auth_type = "basic".into();
+        cfg.login = prompt("Atlassian account email", &existing.login)?;
+    } else {
+        // "Local" is what jira-cli and jt write for Data Center / Server.
+        cfg.installation = "Local".into();
+        let default_auth = if existing.auth_type.is_empty() {
+            "bearer"
+        } else {
+            &existing.auth_type
+        };
+        cfg.auth_type = prompt(
+            "Auth (bearer = personal access token, basic = username + password)",
+            default_auth,
+        )?
+        .to_lowercase();
+        cfg.login = prompt("Jira username", &existing.login)?;
+    }
     let Some(token) = auth::find(&cfg) else {
         bail!(
-            "no API token found. Create one at https://id.atlassian.com/manage-profile/security/api-tokens, then `export RJIRA_API_TOKEN=...` (in your shell profile) and rerun 'rjira init'"
+            "{}; put it in your shell profile and rerun 'rjira init'",
+            no_token_hint(&cfg)
         );
     };
-    let client = Client::new(&cfg.server, &cfg.login, &token.value);
+    let client = client_for(&cfg, &token.value);
     let me = client.myself().context("signing in failed")?;
     println!(
         "signed in as {} (token from {})",
@@ -874,22 +910,28 @@ fn doctor(sel: Option<&str>) -> bool {
         return fail("server", "no server in config", "rerun 'rjira init'");
     }
     ok("server", &cfg.server);
-    if !cfg.is_cloud() {
-        return fail(
-            "cloud",
-            &format!("installation is {:?}", cfg.installation),
-            "rjira supports Jira Cloud only for now",
-        );
+    if cfg.is_cloud() {
+        ok("install", "Cloud");
+    } else {
+        let auth = if cfg.uses_bearer() {
+            "personal access token"
+        } else {
+            "basic"
+        };
+        ok("install", &format!("Data Center / Server ({auth} auth)"));
     }
     let Some(token) = auth::find(&cfg) else {
         return fail(
             "token",
-            "no API token found",
-            "export RJIRA_API_TOKEN=..., add it to ~/.netrc, or store it in the OS keyring (service rjira)",
+            "no token found",
+            &format!(
+                "{}; or add it to ~/.netrc, or store it in the OS keyring (service rjira)",
+                no_token_hint(&cfg)
+            ),
         );
     };
     ok("token", &format!("from {}", token.source));
-    let client = Client::new(&cfg.server, &cfg.login, &token.value);
+    let client = client_for(&cfg, &token.value);
     match client.server_info() {
         Ok(info) => ok(
             "reachable",
@@ -909,7 +951,13 @@ fn doctor(sel: Option<&str>) -> bool {
             return fail(
                 "auth",
                 &format!("{e:#}"),
-                "login must be your Atlassian email; create a new API token if it expired",
+                if cfg.is_cloud() {
+                    "login must be your Atlassian email; create a new API token if it expired"
+                } else if cfg.uses_bearer() {
+                    "create a new personal access token if it expired or was revoked"
+                } else {
+                    "check the username and password, or switch to auth_type: bearer"
+                },
             );
         }
     }

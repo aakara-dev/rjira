@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Config {
     pub server: String,
-    /// Atlassian account email, used for basic auth with an API token.
+    /// Cloud: the Atlassian account email. Data Center: the username (only
+    /// needed for basic auth and to look the token up in netrc/keyring).
     pub login: String,
     pub installation: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -148,8 +149,18 @@ impl Config {
         Ok(path)
     }
 
+    /// Anything but Cloud (jira-cli and jt write "Local") is Data Center or
+    /// Server.
     pub fn is_cloud(&self) -> bool {
         self.installation.is_empty() || self.installation.eq_ignore_ascii_case("cloud")
+    }
+
+    /// Data Center auth: `auth_type: bearer` sends the token as a personal
+    /// access token; `basic` (or unset, with a login) uses login + password.
+    pub fn uses_bearer(&self) -> bool {
+        !self.is_cloud()
+            && (self.auth_type.eq_ignore_ascii_case("bearer")
+                || (self.auth_type.is_empty() && self.login.is_empty()))
     }
 
     /// Resolves a selector (saved project name or Jira key) to a project key.
@@ -253,6 +264,23 @@ tui: {start: mine, watch_interval: 5m}
             c.browse_url("DATA-1"),
             "https://example.atlassian.net/browse/DATA-1"
         );
+    }
+
+    #[test]
+    fn data_center_auth_type() {
+        let c: Config = serde_yaml_ng::from_str(
+            "server: https://jira.corp\ninstallation: Local\nauth_type: bearer\nlogin: me\n",
+        )
+        .unwrap();
+        assert!(!c.is_cloud());
+        assert!(c.uses_bearer());
+        let c: Config =
+            serde_yaml_ng::from_str("installation: Local\nauth_type: basic\nlogin: me\n").unwrap();
+        assert!(!c.uses_bearer());
+        let c: Config = serde_yaml_ng::from_str("installation: Local\n").unwrap();
+        assert!(c.uses_bearer(), "no login means a personal access token");
+        let c: Config = serde_yaml_ng::from_str("auth_type: bearer\n").unwrap();
+        assert!(!c.uses_bearer(), "Cloud always uses basic auth");
     }
 
     #[test]

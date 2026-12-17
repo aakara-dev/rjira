@@ -30,7 +30,7 @@ url() { echo "https://github.com/$REPO/releases/download/$tag/rjira-$tag-$1.tar.
 
 formula="$(cat <<RUBY
 class Rjira < Formula
-  desc "Keyboard-driven Jira Cloud TUI and CLI"
+  desc "Keyboard-driven Jira TUI and CLI for Cloud and Data Center"
   homepage "https://github.com/$REPO"
   version "$version"
   license "MIT"
@@ -64,7 +64,7 @@ class Rjira < Formula
 
   def caveats
     <<~EOS
-      Set your Jira Cloud API token, then run the setup check:
+      Set your Jira API token (or Data Center personal access token), then run the setup check:
         export RJIRA_API_TOKEN=...   # https://id.atlassian.com/manage-profile/security/api-tokens
         rjira init && rjira doctor
     EOS

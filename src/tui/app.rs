@@ -1870,7 +1870,9 @@ impl App {
                 self.cycle = 2;
                 self.open_board();
             }
-            "epic" if !arg.is_empty() => self.push_list(jql::epic_children(&arg.to_uppercase())),
+            "epic" if !arg.is_empty() => {
+                self.push_list(jql::epic_children(&arg.to_uppercase(), self.cfg.is_cloud()))
+            }
             "save" => self.save_query(arg),
             "theme" if arg.is_empty() => self.theme_picker(),
             "theme" => self.set_theme(arg),

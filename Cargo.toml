@@ -3,7 +3,7 @@ name = "rjira"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Keyboard-driven Jira Cloud TUI and CLI"
+description = "Keyboard-driven Jira TUI and CLI for Cloud and Data Center"
 license = "MIT"
 
 [dependencies]

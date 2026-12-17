@@ -1,4 +1,4 @@
-//! Blocking Jira Cloud REST v3 client.
+//! Blocking Jira client: Cloud (REST v3) or Data Center / Server (REST v2).
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,10 +20,21 @@ const DETAIL_FIELDS: &str = "summary,status,issuetype,priority,assignee,reporter
 const MAX_ATTEMPTS: u32 = 3;
 const MAX_DELAY: Duration = Duration::from_secs(10);
 
+/// Which Jira product the server runs. They differ in API version, rich-text
+/// format, user identity, search paging and how epics link to children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    /// REST v3: ADF bodies, accountId, /search/jql with page tokens.
+    Cloud,
+    /// REST v2: plain (wiki markup) bodies, usernames, /search with startAt.
+    DataCenter,
+}
+
 pub struct Client {
     agent: ureq::Agent,
     base: String,
     auth: String,
+    flavor: Flavor,
     retry_base: Duration,
 }
 
@@ -37,7 +48,9 @@ pub struct ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let hint = match self.status {
-            401 => " (check the login email and API token)",
+            401 => {
+                " (check the login and token: an API token on Cloud, a personal access token on Data Center)"
+            }
             403 => " (no permission)",
             404 => " (not found, or no permission to see it)",
             _ => "",
@@ -56,7 +69,24 @@ enum Method {
 }
 
 impl Client {
+    /// A Jira Cloud client: basic auth with the account email and API token.
     pub fn new(server: &str, login: &str, token: &str) -> Self {
+        let auth = format!("Basic {}", base64(format!("{login}:{token}").as_bytes()));
+        Self::build(server, auth, Flavor::Cloud)
+    }
+
+    /// A Data Center / Server client. `bearer` sends the token as a personal
+    /// access token; otherwise it is the password for basic auth with `login`.
+    pub fn data_center(server: &str, login: &str, token: &str, bearer: bool) -> Self {
+        let auth = if bearer {
+            format!("Bearer {token}")
+        } else {
+            format!("Basic {}", base64(format!("{login}:{token}").as_bytes()))
+        };
+        Self::build(server, auth, Flavor::DataCenter)
+    }
+
+    fn build(server: &str, auth: String, flavor: Flavor) -> Self {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(20)))
@@ -66,8 +96,23 @@ impl Client {
         Client {
             agent,
             base: server.trim_end_matches('/').to_owned(),
-            auth: format!("Basic {}", base64(format!("{login}:{token}").as_bytes())),
+            auth,
+            flavor,
             retry_base: Duration::from_millis(500),
+        }
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        self.flavor == Flavor::Cloud
+    }
+
+    /// Rich text as the server expects it: ADF on Cloud, a plain string
+    /// (read as wiki markup) on Data Center.
+    pub fn text_value(&self, text: &str) -> Value {
+        if self.is_cloud() {
+            adf::from_text(text)
+        } else {
+            Value::String(text.to_owned())
         }
     }
 
@@ -85,11 +130,13 @@ impl Client {
         body: Option<&Value>,
     ) -> Result<String> {
         // Paths under /rest/ (the agile API) are used as given; others are
-        // platform REST v3.
+        // platform REST: v3 on Cloud, v2 on Data Center (which has no v3).
         let url = if path.starts_with("/rest/") {
             format!("{}{path}", self.base)
-        } else {
+        } else if self.is_cloud() {
             format!("{}/rest/api/3{path}", self.base)
+        } else {
+            format!("{}/rest/api/2{path}", self.base)
         };
         for attempt in 1.. {
             let res = match method {
@@ -176,16 +223,46 @@ impl Client {
 
     /// One page of results; pass the previous page's token to continue.
     pub fn search(&self, jql: &str, page_token: Option<&str>, max: u32) -> Result<SearchPage> {
+        self.search_fields(jql, FIELDS, page_token, max)
+    }
+
+    fn search_fields(
+        &self,
+        jql: &str,
+        fields: &str,
+        page_token: Option<&str>,
+        max: u32,
+    ) -> Result<SearchPage> {
         let max = max.to_string();
         let mut q = vec![
             ("jql", jql),
-            ("fields", FIELDS),
+            ("fields", fields),
             ("maxResults", max.as_str()),
         ];
-        if let Some(t) = page_token {
-            q.push(("nextPageToken", t));
+        if self.is_cloud() {
+            if let Some(t) = page_token {
+                q.push(("nextPageToken", t));
+            }
+            return self.get("/search/jql", &q);
         }
-        self.get("/search/jql", &q)
+        // Data Center pages by offset; the offset of the next page stands in
+        // for Cloud's page token so callers need not know the difference.
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default, rename_all = "camelCase")]
+        struct R {
+            issues: Vec<Issue>,
+            start_at: usize,
+            total: usize,
+        }
+        q.push(("startAt", page_token.unwrap_or("0")));
+        let r: R = self.get("/search", &q)?;
+        let next = r.start_at + r.issues.len();
+        let more = !r.issues.is_empty() && next < r.total;
+        Ok(SearchPage {
+            issues: r.issues,
+            next_page_token: more.then(|| next.to_string()),
+            is_last: Some(!more),
+        })
     }
 
     pub fn issue(&self, key: &str) -> Result<Issue> {
@@ -245,18 +322,24 @@ impl Client {
             Method::Post,
             &format!("/issue/{key}/comment"),
             &[],
-            Some(&json!({"body": adf::from_text(text)})),
+            Some(&json!({"body": self.text_value(text)})),
         )?;
         Ok(())
     }
 
-    /// Assigns by Cloud account id; `None` unassigns.
+    /// Assigns by `User::account_id` (the username on Data Center); `None`
+    /// unassigns.
     pub fn assign(&self, key: &str, account_id: Option<&str>) -> Result<()> {
+        let body = if self.is_cloud() {
+            json!({"accountId": account_id})
+        } else {
+            json!({"name": account_id})
+        };
         self.send(
             Method::Put,
             &format!("/issue/{key}/assignee"),
             &[],
-            Some(&json!({"accountId": account_id})),
+            Some(&body),
         )?;
         Ok(())
     }
@@ -264,14 +347,20 @@ impl Client {
     pub fn assignable_users(&self, project: &str, query: &str) -> Result<Vec<User>> {
         self.get(
             "/user/assignable/search",
-            &[("project", project), ("query", query), ("maxResults", "20")],
+            &[
+                ("project", project),
+                (self.user_query_param(), query),
+                ("maxResults", "20"),
+            ],
         )
     }
 
     /// People matching a name or email, excluding apps and deactivated users.
     pub fn find_users(&self, query: &str) -> Result<Vec<User>> {
-        let users: Vec<User> =
-            self.get("/user/search", &[("query", query), ("maxResults", "20")])?;
+        let users: Vec<User> = self.get(
+            "/user/search",
+            &[(self.user_query_param(), query), ("maxResults", "20")],
+        )?;
         Ok(users
             .into_iter()
             .filter(|u| {
@@ -279,6 +368,12 @@ impl Client {
                     && u.active != Some(false)
             })
             .collect())
+    }
+
+    /// Data Center's user searches take `username` (matched against
+    /// username, name and email); Cloud's take `query`.
+    fn user_query_param(&self) -> &'static str {
+        if self.is_cloud() { "query" } else { "username" }
     }
 
     /// Sets fields, e.g. `{"summary": "x"}` or `{"labels": ["a"]}`.
@@ -289,7 +384,7 @@ impl Client {
     }
 
     pub fn set_description(&self, key: &str, text: &str) -> Result<()> {
-        self.edit(key, json!({ "description": adf::from_text(text) }))
+        self.edit(key, json!({ "description": self.text_value(text) }))
     }
 
     /// Creates an issue and returns its key.
@@ -307,10 +402,16 @@ impl Client {
             "summary": summary,
         });
         if !description.trim().is_empty() {
-            fields["description"] = adf::from_text(description);
+            fields["description"] = self.text_value(description);
         }
         if let Some(p) = parent.filter(|p| !p.is_empty()) {
-            fields["parent"] = json!({ "key": p });
+            if self.is_cloud() || self.is_subtask_type(project, issue_type)? {
+                fields["parent"] = json!({ "key": p });
+            } else {
+                // Data Center: only sub-tasks have a parent; other issues
+                // join an epic through the Epic Link custom field.
+                fields[self.epic_link_field()?] = json!(p);
+            }
         }
         let text = self.send(
             Method::Post,
@@ -323,6 +424,40 @@ impl Client {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("Jira did not return the new issue key"))
+    }
+
+    fn is_subtask_type(&self, project: &str, issue_type: &str) -> Result<bool> {
+        Ok(self
+            .issue_types(project)?
+            .iter()
+            .any(|t| t.subtask && t.name.eq_ignore_ascii_case(issue_type)))
+    }
+
+    /// The id of the Epic Link custom field (Data Center), e.g. customfield_10100.
+    fn epic_link_field(&self) -> Result<String> {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Schema {
+            custom: String,
+        }
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct F {
+            id: String,
+            name: String,
+            schema: Schema,
+        }
+        let fields: Vec<F> = self.get("/field", &[])?;
+        fields
+            .into_iter()
+            .find(|f| {
+                f.schema.custom == "com.pyxis.greenhopper.jira:gh-epic-link"
+                    || f.name.eq_ignore_ascii_case("Epic Link")
+            })
+            .map(|f| f.id)
+            .ok_or_else(|| {
+                anyhow!("this Jira has no Epic Link field; cannot add the issue to an epic")
+            })
     }
 
     /// Issue types available in a project.
@@ -341,7 +476,7 @@ impl Client {
     pub fn worklog(&self, key: &str, time_spent: &str, comment: &str) -> Result<()> {
         let mut body = json!({ "timeSpent": time_spent });
         if !comment.trim().is_empty() {
-            body["comment"] = adf::from_text(comment);
+            body["comment"] = self.text_value(comment);
         }
         self.send(
             Method::Post,
@@ -355,10 +490,16 @@ impl Client {
     pub fn watch(&self, key: &str, account_id: &str, watch: bool) -> Result<()> {
         let path = format!("/issue/{key}/watchers");
         if watch {
-            // Cloud takes the account id as a bare JSON string.
+            // Both take the account id (username on Data Center) as a bare
+            // JSON string.
             self.send(Method::Post, &path, &[], Some(&json!(account_id)))?;
         } else {
-            self.send(Method::Delete, &path, &[("accountId", account_id)], None)?;
+            let param = if self.is_cloud() {
+                "accountId"
+            } else {
+                "username"
+            };
+            self.send(Method::Delete, &path, &[(param, account_id)], None)?;
         }
         Ok(())
     }
@@ -425,6 +566,13 @@ impl Client {
 
     /// Projects visible to you (first 100).
     pub fn projects(&self) -> Result<Vec<Project>> {
+        if !self.is_cloud() {
+            // Data Center has no paged /project/search; /project lists all.
+            let mut ps: Vec<Project> = self.get("/project", &[])?;
+            ps.sort_by(|a, b| a.key.cmp(&b.key));
+            ps.truncate(100);
+            return Ok(ps);
+        }
         #[derive(serde::Deserialize)]
         struct R {
             values: Vec<Project>,
@@ -532,18 +680,10 @@ impl Client {
 
     /// (done, total) children of an epic, counted over all pages up to 1000.
     pub fn epic_progress(&self, epic: &str) -> Result<(u32, u32)> {
-        let jql = format!("parent = {epic}");
+        let jql = super::jql::epic_clause(epic, self.is_cloud());
         let (mut done, mut total, mut token) = (0, 0, None::<String>);
         loop {
-            let mut q = vec![
-                ("jql", jql.as_str()),
-                ("fields", "status"),
-                ("maxResults", "100"),
-            ];
-            if let Some(t) = &token {
-                q.push(("nextPageToken", t.as_str()));
-            }
-            let page: SearchPage = self.get("/search/jql", &q)?;
+            let page = self.search_fields(&jql, "status", token.as_deref(), 100)?;
             for i in &page.issues {
                 total += 1;
                 if i.status_category() == "done" {
@@ -851,6 +991,177 @@ mod tests {
                 .map(|u| u.display_name.as_str())
                 .collect::<Vec<_>>(),
             ["Ada"]
+        );
+    }
+
+    fn dc(srv: &TestServer) -> Client {
+        Client::data_center(&srv.url, "", "pat", true).with_retry_base(Duration::from_millis(1))
+    }
+
+    #[test]
+    fn data_center_search_uses_v2_bearer_and_start_at() {
+        let srv = TestServer::start(vec![
+            Reply::json(
+                200,
+                r#"{"startAt":0,"maxResults":1,"total":2,"issues":[{"key":"A-1","fields":{"summary":"x"}}]}"#,
+            ),
+            Reply::json(
+                200,
+                r#"{"startAt":1,"maxResults":1,"total":2,"issues":[{"key":"A-2","fields":{"summary":"y"}}]}"#,
+            ),
+        ]);
+        let c = dc(&srv);
+        let p1 = c.search("project = A", None, 1).unwrap();
+        assert!(p1.has_more());
+        assert_eq!(p1.next_page_token.as_deref(), Some("1"));
+        let p2 = c
+            .search("project = A", p1.next_page_token.as_deref(), 1)
+            .unwrap();
+        assert_eq!(p2.issues[0].key, "A-2");
+        assert!(!p2.has_more());
+        let reqs = srv.requests();
+        assert!(
+            reqs[0].line.starts_with("GET /rest/api/2/search?"),
+            "{}",
+            reqs[0].line
+        );
+        assert!(reqs[0].line.contains("startAt=0"));
+        assert!(reqs[1].line.contains("startAt=1"));
+        assert_eq!(reqs[0].header("authorization"), Some("Bearer pat"));
+    }
+
+    #[test]
+    fn data_center_basic_auth_uses_username_and_password() {
+        let srv = TestServer::start(vec![Reply::json(
+            200,
+            r#"{"name":"jdoe","displayName":"J Doe"}"#,
+        )]);
+        let me = Client::data_center(&srv.url, "jdoe", "pw", false)
+            .myself()
+            .unwrap();
+        assert_eq!(
+            me.account_id, "jdoe",
+            "the username stands in for accountId"
+        );
+        let req = &srv.requests()[0];
+        assert!(req.line.starts_with("GET /rest/api/2/myself "));
+        assert_eq!(
+            req.header("authorization"),
+            Some(format!("Basic {}", base64(b"jdoe:pw")).as_str())
+        );
+    }
+
+    #[test]
+    fn data_center_writes_use_plain_text_and_usernames() {
+        let srv = TestServer::start(vec![
+            Reply::json(201, "{}"),
+            Reply::json(204, ""),
+            Reply::json(204, ""),
+            Reply::json(204, ""),
+            Reply::json(201, "{}"),
+            Reply::json(200, r#"[{"name":"ada","displayName":"Ada"}]"#),
+        ]);
+        let c = dc(&srv);
+        c.add_comment("A-1", "hello\n\nworld").unwrap();
+        c.assign("A-1", Some("jdoe")).unwrap();
+        c.assign("A-1", None).unwrap();
+        c.watch("A-1", "jdoe", false).unwrap();
+        c.worklog("A-1", "1h", "note").unwrap();
+        let users = c.assignable_users("A", "ad").unwrap();
+        assert_eq!(users[0].account_id, "ada");
+        let reqs = srv.requests();
+        assert!(
+            reqs[0]
+                .line
+                .starts_with("POST /rest/api/2/issue/A-1/comment ")
+        );
+        assert_eq!(json_of(&reqs[0].body), json!({"body": "hello\n\nworld"}));
+        assert_eq!(json_of(&reqs[1].body), json!({"name": "jdoe"}));
+        assert_eq!(json_of(&reqs[2].body), json!({"name": null}));
+        assert!(
+            reqs[3]
+                .line
+                .starts_with("DELETE /rest/api/2/issue/A-1/watchers?username=jdoe "),
+            "{}",
+            reqs[3].line
+        );
+        assert_eq!(
+            json_of(&reqs[4].body),
+            json!({"timeSpent": "1h", "comment": "note"})
+        );
+        assert!(reqs[5].line.contains("username=ad"), "{}", reqs[5].line);
+    }
+
+    #[test]
+    fn data_center_create_under_epic_sets_epic_link() {
+        let srv = TestServer::start(vec![
+            Reply::json(
+                200,
+                r#"{"issueTypes":[{"name":"Story","subtask":false},{"name":"Sub-task","subtask":true}]}"#,
+            ),
+            Reply::json(
+                200,
+                r#"[{"id":"summary","name":"Summary","schema":{}},{"id":"customfield_10100","name":"Epic Link","schema":{"custom":"com.pyxis.greenhopper.jira:gh-epic-link"}}]"#,
+            ),
+            Reply::json(201, r#"{"key":"A-10"}"#),
+            Reply::json(
+                200,
+                r#"{"issueTypes":[{"name":"Sub-task","subtask":true}]}"#,
+            ),
+            Reply::json(201, r#"{"key":"A-11"}"#),
+        ]);
+        let c = dc(&srv);
+        assert_eq!(
+            c.create("A", "Story", "S", "body", Some("A-1")).unwrap(),
+            "A-10"
+        );
+        assert_eq!(
+            c.create("A", "Sub-task", "T", "", Some("A-10")).unwrap(),
+            "A-11"
+        );
+        let reqs = srv.requests();
+        let f = &json_of(&reqs[2].body)["fields"];
+        assert_eq!(f["customfield_10100"], "A-1");
+        assert_eq!(f["description"], "body");
+        assert!(f.get("parent").is_none());
+        assert_eq!(
+            json_of(&reqs[4].body)["fields"]["parent"],
+            json!({"key": "A-10"})
+        );
+    }
+
+    #[test]
+    fn data_center_epic_progress_uses_epic_link() {
+        let srv = TestServer::start(vec![Reply::json(
+            200,
+            r#"{"startAt":0,"total":2,"issues":[
+                {"key":"A-2","fields":{"status":{"statusCategory":{"key":"done"}}}},
+                {"key":"A-3","fields":{"status":{"statusCategory":{"key":"new"}}}}]}"#,
+        )]);
+        assert_eq!(dc(&srv).epic_progress("A-1").unwrap(), (1, 2));
+        let line = &srv.requests()[0].line;
+        assert!(
+            line.contains("jql=%22Epic+Link%22+%3D+A-1")
+                || line.contains("jql=%22Epic%20Link%22%20%3D%20A-1"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn data_center_projects_use_plain_list() {
+        let srv = TestServer::start(vec![Reply::json(
+            200,
+            r#"[{"key":"ZED","name":"Z"},{"key":"ABC","name":"A"}]"#,
+        )]);
+        let ps = dc(&srv).projects().unwrap();
+        assert_eq!(
+            ps.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(),
+            ["ABC", "ZED"]
+        );
+        assert!(
+            srv.requests()[0]
+                .line
+                .starts_with("GET /rest/api/2/project ")
         );
     }
 }

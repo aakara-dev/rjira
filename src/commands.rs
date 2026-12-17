@@ -23,7 +23,8 @@ fn project_of(key: &str) -> &str {
     key.split('-').next().unwrap_or(key)
 }
 
-/// Resolves "me", "none" or a name/email to an account id (None = unassign).
+/// Resolves "me", "none" or a name/email to an account id, the username on
+/// Data Center (None = unassign).
 pub fn resolve_assignee(client: &Client, key: &str, who: &str) -> Result<(Option<String>, String)> {
     match who.to_lowercase().as_str() {
         "me" => {
@@ -84,8 +85,9 @@ pub struct EditArgs {
     pub description: Option<String>,
 }
 
-/// Builds the `fields` object for PUT /issue; description goes separately as ADF.
-pub fn edit_fields(a: &EditArgs) -> Value {
+/// Builds the `fields` object for PUT /issue; the description is converted
+/// by `client` (ADF on Cloud, plain text on Data Center).
+pub fn edit_fields(a: &EditArgs, client: &Client) -> Value {
     let mut f = json!({});
     if let Some(s) = &a.summary {
         f["summary"] = json!(s);
@@ -98,7 +100,7 @@ pub fn edit_fields(a: &EditArgs) -> Value {
         f["labels"] = json!(labels);
     }
     if let Some(d) = &a.description {
-        f["description"] = crate::jira::adf::from_text(d);
+        f["description"] = client.text_value(d);
     }
     f
 }
@@ -345,12 +347,15 @@ mod tests {
 
     #[test]
     fn edit_fields_only_sets_given_fields() {
-        let f = edit_fields(&EditArgs {
-            summary: None,
-            priority: Some("High".into()),
-            labels: Some("a, b".into()),
-            description: None,
-        });
+        let f = edit_fields(
+            &EditArgs {
+                summary: None,
+                priority: Some("High".into()),
+                labels: Some("a, b".into()),
+                description: None,
+            },
+            &Client::new("http://localhost", "me", "tok"),
+        );
         assert_eq!(
             f,
             json!({"priority": {"name": "High"}, "labels": ["a", "b"]})
