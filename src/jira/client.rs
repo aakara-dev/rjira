@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use super::adf;
 use super::types::{
-    Board, Issue, IssueTypeInfo, LinkType, Project, SearchPage, ServerInfo, Sprint, Transition,
-    User, Version,
+    Board, BoardColumn, BoardConfig, Issue, IssueTypeInfo, LinkType, Project, SearchPage,
+    ServerInfo, Sprint, Transition, User, Version,
 };
 
 /// Fields requested for lists and issue views. Asking for *all would also
@@ -445,6 +445,116 @@ impl Client {
         }
         let q = [("projectKeyOrId", project), ("maxResults", "50")];
         Ok(self.get::<R>("/rest/agile/1.0/board", &q)?.values)
+    }
+
+    /// The board's name, type and columns (with the status ids in each).
+    pub fn board_config(&self, board_id: u64) -> Result<BoardConfig> {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Id {
+            id: String,
+        }
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Col {
+            name: String,
+            statuses: Vec<Id>,
+        }
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Cols {
+            columns: Vec<Col>,
+        }
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default, rename_all = "camelCase")]
+        struct R {
+            name: String,
+            #[serde(rename = "type")]
+            kind: String,
+            column_config: Cols,
+        }
+        let r: R = self.get(
+            &format!("/rest/agile/1.0/board/{board_id}/configuration"),
+            &[],
+        )?;
+        Ok(BoardConfig {
+            name: r.name,
+            kind: r.kind,
+            columns: r
+                .column_config
+                .columns
+                .into_iter()
+                .map(|c| BoardColumn {
+                    name: c.name,
+                    statuses: c.statuses.into_iter().map(|s| s.id).collect(),
+                })
+                .collect(),
+        })
+    }
+
+    /// Issues of a board (optionally narrowed by JQL), all pages up to 500.
+    pub fn board_issues(&self, board_id: u64, jql: &str) -> Result<Vec<Issue>> {
+        self.agile_issues(&format!("/rest/agile/1.0/board/{board_id}/issue"), jql)
+    }
+
+    /// Issues in a sprint, all pages up to 500.
+    pub fn sprint_issues(&self, sprint_id: u64) -> Result<Vec<Issue>> {
+        self.agile_issues(&format!("/rest/agile/1.0/sprint/{sprint_id}/issue"), "")
+    }
+
+    /// The agile API still pages by startAt/total, unlike /search/jql.
+    fn agile_issues(&self, path: &str, jql: &str) -> Result<Vec<Issue>> {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default, rename_all = "camelCase")]
+        struct R {
+            issues: Vec<Issue>,
+            total: usize,
+        }
+        let mut out = Vec::new();
+        loop {
+            let start = out.len().to_string();
+            let mut q = vec![
+                ("fields", FIELDS),
+                ("maxResults", "100"),
+                ("startAt", start.as_str()),
+            ];
+            if !jql.is_empty() {
+                q.push(("jql", jql));
+            }
+            let page: R = self.get(path, &q)?;
+            let n = page.issues.len();
+            out.extend(page.issues);
+            if n == 0 || out.len() >= page.total || out.len() >= 500 {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// (done, total) children of an epic, counted over all pages up to 1000.
+    pub fn epic_progress(&self, epic: &str) -> Result<(u32, u32)> {
+        let jql = format!("parent = {epic}");
+        let (mut done, mut total, mut token) = (0, 0, None::<String>);
+        loop {
+            let mut q = vec![
+                ("jql", jql.as_str()),
+                ("fields", "status"),
+                ("maxResults", "100"),
+            ];
+            if let Some(t) = &token {
+                q.push(("nextPageToken", t.as_str()));
+            }
+            let page: SearchPage = self.get("/search/jql", &q)?;
+            for i in &page.issues {
+                total += 1;
+                if i.status_category() == "done" {
+                    done += 1;
+                }
+            }
+            if !page.has_more() || total >= 1000 {
+                return Ok((done, total));
+            }
+            token = page.next_page_token;
+        }
     }
 
     /// Fix versions (releases) of a project.

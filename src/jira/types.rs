@@ -61,10 +61,12 @@ pub struct LinkType {
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
+#[serde(rename_all = "camelCase")]
 pub struct Sprint {
     pub id: u64,
     pub name: String,
     pub state: String,
+    pub end_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -77,6 +79,7 @@ pub struct IssueTypeInfo {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Status {
+    pub id: String,
     pub name: String,
     pub status_category: Option<StatusCategory>,
 }
@@ -207,4 +210,19 @@ pub struct Version {
     pub released: bool,
     pub archived: bool,
     pub release_date: Option<String>,
+}
+
+/// An agile board's columns, each mapped to status ids.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoardConfig {
+    pub name: String,
+    /// "scrum", "kanban" or "simple" (team-managed).
+    pub kind: String,
+    pub columns: Vec<BoardColumn>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoardColumn {
+    pub name: String,
+    pub statuses: Vec<String>,
 }

@@ -4,7 +4,10 @@
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::jira::{Client, Issue, IssueTypeInfo, LinkType, SearchPage, Sprint, Transition, User};
+use crate::jira::{
+    BoardConfig, Client, Issue, IssueTypeInfo, LinkType, Project, SearchPage, Sprint, Transition,
+    User,
+};
 
 pub trait Backend: Send + Sync {
     fn search(&self, jql: &str, page_token: Option<&str>, max: u32) -> Result<SearchPage>;
@@ -30,6 +33,11 @@ pub trait Backend: Send + Sync {
     fn move_to_sprint(&self, sprint_id: u64, keys: &[String]) -> Result<()>;
     fn move_to_backlog(&self, keys: &[String]) -> Result<()>;
     fn rank(&self, keys: &[String], before: Option<&str>, after: Option<&str>) -> Result<()>;
+    fn projects(&self) -> Result<Vec<Project>>;
+    fn board_config(&self, board_id: u64) -> Result<BoardConfig>;
+    fn board_issues(&self, board_id: u64, jql: &str) -> Result<Vec<Issue>>;
+    fn sprint_issues(&self, sprint_id: u64) -> Result<Vec<Issue>>;
+    fn epic_progress(&self, epic: &str) -> Result<(u32, u32)>;
 }
 
 impl Backend for Client {
@@ -104,5 +112,20 @@ impl Backend for Client {
     }
     fn rank(&self, keys: &[String], before: Option<&str>, after: Option<&str>) -> Result<()> {
         Client::rank(self, keys, before, after)
+    }
+    fn projects(&self) -> Result<Vec<Project>> {
+        Client::projects(self)
+    }
+    fn board_config(&self, board_id: u64) -> Result<BoardConfig> {
+        Client::board_config(self, board_id)
+    }
+    fn board_issues(&self, board_id: u64, jql: &str) -> Result<Vec<Issue>> {
+        Client::board_issues(self, board_id, jql)
+    }
+    fn sprint_issues(&self, sprint_id: u64) -> Result<Vec<Issue>> {
+        Client::sprint_issues(self, sprint_id)
+    }
+    fn epic_progress(&self, epic: &str) -> Result<(u32, u32)> {
+        Client::epic_progress(self, epic)
     }
 }

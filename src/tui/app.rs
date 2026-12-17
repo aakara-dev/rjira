@@ -1,5 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
+
+#[path = "views.rs"]
+mod views;
+pub use views::{BoardView, HomeView, StatsSections};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
@@ -22,6 +26,8 @@ pub struct ListView {
     pub filtering: bool,
     /// Keys marked with v/V for bulk actions.
     pub marked: BTreeSet<String>,
+    /// Epics lists: key -> (done, total) children.
+    pub progress: HashMap<String, (u32, u32)>,
 }
 
 impl ListView {
@@ -59,6 +65,8 @@ pub struct DetailView {
 pub enum View {
     List(ListView),
     Detail(DetailView),
+    Board(BoardView),
+    Home(HomeView),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,6 +96,7 @@ pub enum PickKind {
     Priority { key: String },
     LinkType { key: String },
     Sprint { keys: Vec<String> },
+    Theme,
 }
 
 /// Where a picker gets items as you type; None filters `items` locally.
@@ -212,6 +221,12 @@ pub enum Popup {
         job: Job,
     },
     Create(CreateForm),
+    Stats {
+        title: String,
+        sections: StatsSections,
+        done: usize,
+        total: usize,
+    },
     Help,
     Leader,
 }
@@ -228,7 +243,10 @@ pub const LEADER: &[(char, &str, &str)] = &[
     ('m', "assigned to me", "mine"),
     ('U', "another user's issues", "user"),
     ('i', "project issues", "issues"),
+    ('h', "my work (home)", "home"),
+    ('k', "board", "board"),
     ('s', "active sprint", "sprint"),
+    ('e', "epics", "epics"),
     ('B', "backlog", "backlog"),
     ('r', "recently viewed", "recent"),
     ('w', "watching", "watching"),
@@ -260,6 +278,19 @@ pub struct App {
     stashed_create: Option<CreateForm>,
     /// Body rows from the last render, for page moves.
     pub(super) page_rows: usize,
+    /// Preview pane beside lists (toggle with p).
+    pub preview: bool,
+    prev_project: Option<String>,
+    /// Position in the tab cycle of views.
+    cycle: usize,
+    /// Watched-issue polling; zero disables.
+    pub(super) watch_every: Duration,
+    pub(super) watch_next: Instant,
+    watch_pending: bool,
+    watch_primed: bool,
+    watch_seen: HashMap<String, String>,
+    /// Whether :save and :theme write the config file (off in tests).
+    pub persist: bool,
 }
 
 fn ctrl(k: &KeyEvent, c: char) -> bool {
@@ -363,13 +394,43 @@ impl App {
             pending_g: false,
             stashed_create: None,
             page_rows: 20,
+            preview: true,
+            prev_project: None,
+            cycle: 1,
+            watch_every: Duration::ZERO,
+            watch_next: Instant::now(),
+            watch_pending: false,
+            watch_primed: false,
+            watch_seen: HashMap::new(),
+            persist: false,
         };
+        if !app.cfg.theme.is_empty() && !super::theme::set(&app.cfg.theme) {
+            app.toast_err(format!(
+                "unknown theme {:?}; using {}",
+                app.cfg.theme,
+                super::theme::pal().name
+            ));
+        }
+        match crate::config::parse_interval(app.cfg.tui.watch_interval.as_deref()) {
+            Ok(d) => {
+                app.watch_every = d;
+                // The first poll only records a baseline.
+                app.watch_next = Instant::now();
+            }
+            Err(e) => app.toast_err(format!("{e:#}; notifications are off")),
+        }
         let start = start
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| app.cfg.tui.start.clone());
         if jql::is_issue_key(&start.to_uppercase()) {
             app.replace(jql::builtin("mine", &app.project).expect("builtin"));
             app.push_detail(start.to_uppercase());
+        } else if start == "home" {
+            app.open_home();
+            app.cycle = 0;
+        } else if start == "board" && app.cfg.board_id(&app.project).is_some() {
+            app.open_board();
+            app.cycle = 2;
         } else {
             let spec = jql::builtin(&start, &app.project)
                 .or_else(|| jql::builtin("mine", &app.project))
@@ -416,6 +477,7 @@ impl App {
         {
             self.toast = None;
         }
+        self.maybe_poll();
     }
 
     // ---- views -------------------------------------------------------------
@@ -439,6 +501,7 @@ impl App {
             filter: String::new(),
             filtering: false,
             marked: BTreeSet::new(),
+            progress: HashMap::new(),
         }
     }
 
@@ -476,9 +539,12 @@ impl App {
                     });
                 }
                 View::Detail(d) => jobs.push(Job::Issue { key: d.key.clone() }),
+                View::Board(_) | View::Home(_) => {}
             }
         }
         self.jobs.extend(jobs);
+        self.reload_board(None);
+        self.reload_home();
     }
 
     /// Number of marked issues in the current list.
@@ -496,6 +562,8 @@ impl App {
                 key: d.key.clone(),
                 ..Default::default()
             })),
+            View::Board(b) => b.selected().cloned(),
+            View::Home(h) => h.selected().cloned(),
         }
     }
 
@@ -530,6 +598,7 @@ impl App {
         match msg {
             Msg::Searched { list, append, page } => {
                 let mut err = None;
+                let mut epics = Vec::new();
                 if let Some(l) = self.stack.iter_mut().find_map(|v| match v {
                     View::List(l) if l.id == list => Some(l),
                     _ => None,
@@ -537,6 +606,9 @@ impl App {
                     l.loading = false;
                     match page {
                         Ok(p) => {
+                            if l.spec.name == "epics" {
+                                epics = p.issues.iter().map(|i| i.key.clone()).collect();
+                            }
                             l.next = if p.has_more() {
                                 p.next_page_token.clone()
                             } else {
@@ -567,7 +639,17 @@ impl App {
                 if let Some(e) = err {
                     self.toast_err(e);
                 }
+                self.queue_epic_progress(list, epics);
             }
+            Msg::Projects(r) => self.handle_projects(r),
+            Msg::Board { seq, data } => self.handle_board(seq, data),
+            Msg::MoveFailed(e) => {
+                self.toast_err(e);
+                self.reload_board(None);
+            }
+            Msg::HomeSection { seq, idx, page } => self.handle_home(seq, idx, page),
+            Msg::EpicProgress { list, progress } => self.handle_epic_progress(list, progress),
+            Msg::Watched(r) => self.handle_watched(r),
             Msg::Issue { key, issue } => {
                 let mut err = None;
                 for v in &mut self.stack {
@@ -866,6 +948,10 @@ impl App {
             return;
         }
 
+        if !k.modifiers.contains(KeyModifiers::CONTROL) && (self.board_key(&k) || self.home_key(&k))
+        {
+            return;
+        }
         let was_g = std::mem::take(&mut self.pending_g);
         if ctrl(&k, 'k') {
             return self.open_search(String::new());
@@ -943,6 +1029,15 @@ impl App {
                     }
                 }
             }
+            KeyCode::Tab => self.cycle_view(),
+            KeyCode::Char('p') => {
+                self.preview = !self.preview;
+                self.toast(if self.preview {
+                    "preview on (needs 110+ columns)"
+                } else {
+                    "preview off"
+                });
+            }
             KeyCode::Char('K') => self.rank(-1),
             KeyCode::Char('J') => self.rank(1),
             KeyCode::Char('n') => self.create_form(),
@@ -986,6 +1081,7 @@ impl App {
                     });
                 }
             }
+            Some(View::Board(_) | View::Home(_)) => {}
             Some(View::Detail(d)) => {
                 let step = if delta.abs() > rows as i64 * 4 {
                     delta.signum() * 10_000
@@ -1206,32 +1302,26 @@ impl App {
         self.picker_changed();
     }
 
-    fn project_picker(&mut self) {
-        let items: Vec<PickItem> = self
-            .cfg
-            .projects
-            .iter()
-            .filter(|(_, p)| !p.project.key.is_empty())
-            .map(|(name, p)| PickItem::new(name, &p.project.key, &p.project.key))
-            .collect();
-        if items.is_empty() {
-            return self.toast("no saved projects: use :project KEY");
-        }
-        self.popup = Some(Popup::Picker(
-            Picker::new("switch project", PickKind::Project).with_items(items),
-        ));
-    }
-
     fn switch_project(&mut self, key: String) {
-        self.project = key.to_uppercase();
-        let name = match self.stack.first() {
-            Some(View::List(l)) if jql::BUILTIN.contains(&l.spec.name.as_str()) => {
-                l.spec.name.clone()
+        let key = key.to_uppercase();
+        if key != self.project {
+            self.prev_project = Some(std::mem::replace(&mut self.project, key));
+        }
+        // Stay on the same kind of view in the new project.
+        match self.stack.first() {
+            Some(View::Home(_)) => self.open_home(),
+            Some(View::Board(_)) if self.cfg.board_id(&self.project).is_some() => self.open_board(),
+            first => {
+                let name = match first {
+                    Some(View::List(l)) if jql::BUILTIN.contains(&l.spec.name.as_str()) => {
+                        l.spec.name.clone()
+                    }
+                    _ => "issues".into(),
+                };
+                let spec = jql::builtin(&name, &self.project).expect("builtin");
+                self.replace(spec);
             }
-            _ => "issues".into(),
-        };
-        let spec = jql::builtin(&name, &self.project).expect("builtin");
-        self.replace(spec);
+        }
         self.toast(format!("project {}", self.project));
     }
 
@@ -1298,7 +1388,7 @@ impl App {
 
     fn popup_key(&mut self, popup: Popup, k: KeyEvent) {
         match popup {
-            Popup::Help => {} // any key closes
+            Popup::Help | Popup::Stats { .. } => {} // any key closes
             Popup::Leader => {
                 if let KeyCode::Char(c) = k.code
                     && let Some((_, _, cmd)) = LEADER.iter().find(|(key, _, _)| *key == c)
@@ -1674,6 +1764,7 @@ impl App {
             }
             PickKind::User => self.replace(jql::user_list(&it.value, &it.label)),
             PickKind::Project => self.switch_project(it.value),
+            PickKind::Theme => self.set_theme(&it.value),
             PickKind::EditField { key } => {
                 let issue = self.selected().unwrap_or_default();
                 match it.value.as_str() {
@@ -1757,9 +1848,11 @@ impl App {
             "search" | "s" | "find" => self.open_search(arg.to_owned()),
             "user" | "who" => self.user_picker(arg),
             "new" | "create" => self.create_form(),
-            "project" | "p" => {
+            "project" | "p" | "proj" => {
                 if arg.is_empty() {
                     self.project_picker();
+                } else if arg == "-" {
+                    self.previous_project();
                 } else {
                     let key = self.cfg.resolve_project(arg);
                     self.switch_project(key);
@@ -1769,6 +1862,19 @@ impl App {
                 self.effects
                     .push(Effect::Open(self.cfg.browse_url(&arg.to_uppercase())));
             }
+            "home" | "dash" | "dashboard" | "work" => {
+                self.cycle = 0;
+                self.open_home();
+            }
+            "board" | "kanban" | "b" => {
+                self.cycle = 2;
+                self.open_board();
+            }
+            "epic" if !arg.is_empty() => self.push_list(jql::epic_children(&arg.to_uppercase())),
+            "save" => self.save_query(arg),
+            "theme" if arg.is_empty() => self.theme_picker(),
+            "theme" => self.set_theme(arg),
+            "export" | "x" => self.export(arg),
             "query" | "jql" => {
                 if arg.is_empty() {
                     return self.open_search(">".into());

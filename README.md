@@ -92,10 +92,12 @@ Getting around:
 | `j` `k` `gg` `G` `ctrl+d` `ctrl+u` | move |
 | `esc` / `h` / `q` | back (`q` quits at the top) |
 | `/` | filter the current list |
+| `tab` | cycle views: home, issues, board, sprint, backlog, recent |
+| `p` | toggle the preview pane beside lists (110+ columns wide) |
 | `space` | menu: lists, another user, switch project |
 | `:` | command line, see below |
 | `ctrl+k` | search: text as you type, `#12` jump to key, `>JQL`, `@name`, `*saved` |
-| `ctrl+p` | switch project |
+| `ctrl+p` | switch project: saved ones first, then every project you can see |
 | `ctrl+r` | refresh |
 | `?` | all keys |
 
@@ -106,10 +108,30 @@ Commands (`:`):
 | `:mine` `:issues` `:sprint` `:backlog` `:recent` `:watching` `:reported` `:bugs` `:updated` | built-in lists |
 | `:user ada` (or `space U`) | **someone else's** unresolved issues, across projects |
 | `:query NAME` / `:query JQL` | a saved query from the config, or raw JQL |
-| `:project OPS` | switch project |
+| `:project OPS` / `:project -` | switch project / back to the previous one |
+| `:home` | **My work**: in progress, up next, due this week, watching, reported |
+| `:board` | the project's board: the active sprint (scrum) or open work |
+| `:epics` / `:epic KEY` | epics with child progress bars / the issues in an epic |
+| `:save NAME` | save the current list's JQL as `:NAME` (and `*NAME` in search) |
+| `:theme [NAME]` | tokyonight, catppuccin, gruvbox or nord (saved to the config) |
+| `:export [csv\|md] [path]` | write the current view's issues to a file |
 | `:DATA-12` | open an issue |
 
 Long lists load more pages as you scroll.
+
+On the **board**, `h`/`l` pick a column, `j`/`k` a card, `H`/`L` move the
+card one column left or right (rjira picks the transition into that
+column's status), `[`/`]` switch sprints and `S` shows stats. The other issue
+keys (`t`, `c`, `a`, `e`, ...) work on the selected card. Scrum boards show
+the active sprint; kanban and team-managed boards show open work plus
+anything resolved in the last two weeks.
+
+On **home**, `[`/`]` jump between sections and `O` opens a section as a list.
+
+**Notifications**: every 5 minutes rjira checks issues you watch or are
+assigned and shows a message when one changed since the last check. The first
+check only records the current state. Set `tui.watch_interval` (`30s`, `5m`,
+`1h`, or `0` to turn it off) and `tui.bell: true` for a terminal bell.
 
 ## 4. Use the CLI
 
@@ -171,8 +193,11 @@ projects:
   ops:  {project: {key: OPS}}
 saved_queries:                # :query NAME and *name in search
   blocked: project = {project} AND status = Blocked
+theme: tokyonight              # catppuccin, gruvbox, nord
 tui:
-  start: mine                 # or issues, sprint, backlog, ...
+  start: mine                 # or home, board, issues, sprint, backlog, ...
+  watch_interval: 5m          # 0 turns notifications off
+  bell: false
 ```
 
 The token never goes in this file.
@@ -201,9 +226,8 @@ retried, so they can't happen twice.
   keyring entry is checked too.
 - Aliases use the same `aliases:` key but expand to rjira commands; jt's
   `issue list ...` expansions need rewriting.
-- Not in rjira yet: the board/kanban view, home dashboard, epics view, preview
-  pane, export, themes, watch notifications and Jira Data Center. Keep `jt`
-  around for those until they land.
+- Epics use Cloud's `parent = KEY`; jt's `"Epic Link"` is Data Center only.
+- Not in rjira yet: Jira Data Center.
 
 ## Development
 

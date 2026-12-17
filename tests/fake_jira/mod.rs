@@ -80,7 +80,13 @@ fn status(name: &str) -> Value {
         "In Progress" | "In Review" => "indeterminate",
         _ => "new",
     };
-    json!({"name": name, "statusCategory": {"key": cat}})
+    let id = match name {
+        "To Do" => "10000",
+        "In Progress" => "3",
+        "In Review" => "10001",
+        _ => "10002",
+    };
+    json!({"id": id, "name": name, "statusCategory": {"key": cat}})
 }
 
 const TRANSITIONS: &[(&str, &str)] = &[
@@ -135,7 +141,8 @@ impl State {
                 }),
             );
             self.order.push(key.clone());
-            self.sprint.insert(key, None);
+            // Seeded work is in the active sprint, so the scrum board has cards.
+            self.sprint.insert(key, Some(7));
         }
     }
 
@@ -591,10 +598,43 @@ fn handle(st: &mut State, req: &Req) -> (u16, Value) {
             200,
             json!({"values": [{"id": 1, "name": "DATA board", "type": "scrum"}]}),
         ),
-        ("agile", "GET", ["board", "1", "sprint"]) => (
-            200,
-            json!({"values": [{"id": 7, "name": "Sprint 7", "state": "active"}, {"id": 8, "name": "Sprint 8", "state": "future"}]}),
-        ),
+        ("agile", "GET", ["board", "1", "sprint"]) => {
+            let all = [
+                json!({"id": 7, "name": "Sprint 7", "state": "active", "endDate": "2026-12-24T17:00:00.000Z"}),
+                json!({"id": 8, "name": "Sprint 8", "state": "future"}),
+            ];
+            let states = q("state");
+            let values: Vec<&Value> = all
+                .iter()
+                .filter(|s| states.is_empty() || states.split(',').any(|w| s["state"] == w))
+                .collect();
+            (200, json!({ "values": values }))
+        }
+        ("agile", "GET", ["board", "1", "configuration"]) => {
+            let col = |n: &str, id: &str| json!({"name": n, "statuses": [{"id": id}]});
+            (
+                200,
+                json!({"id": 1, "name": "DATA board", "type": "scrum", "columnConfig": {"columns": [
+                    col("To Do", "10000"), col("In Progress", "3"), col("In Review", "10001"), col("Done", "10002")]}}),
+            )
+        }
+        ("agile", "GET", ["board", "1", "issue"]) | ("agile", "GET", ["sprint", _, "issue"]) => {
+            let sprint = seg
+                .get(1)
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|_| seg[0] == "sprint");
+            let issues: Vec<Value> = st
+                .order
+                .iter()
+                .filter(|k| sprint.is_none() || st.sprint.get(*k).copied().flatten() == sprint)
+                .filter_map(|k| st.issue_json(k))
+                .collect();
+            let n = issues.len();
+            (
+                200,
+                json!({"startAt": 0, "maxResults": 100, "total": n, "issues": issues}),
+            )
+        }
         ("agile", "POST", ["sprint", id, "issue"]) => {
             let Ok(id) = id.parse::<u64>() else {
                 return err(404, "sprint not found");

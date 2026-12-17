@@ -5,6 +5,7 @@
 
 mod app;
 mod render;
+pub mod theme;
 mod time;
 
 #[cfg(test)]
@@ -25,7 +26,9 @@ pub use app::{App, branch_name, parse_worklog};
 pub use time::now as now_unix;
 
 use crate::backend::Backend;
-use crate::jira::{Issue, IssueTypeInfo, LinkType, SearchPage, Sprint, Transition, User, adf};
+use crate::jira::{
+    BoardConfig, Issue, IssueTypeInfo, LinkType, Project, SearchPage, Sprint, Transition, User, adf,
+};
 
 /// Work that talks to Jira. `run` is called on a worker thread.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,7 +132,47 @@ pub enum Job {
         before: Option<String>,
         after: Option<String>,
     },
+    Projects,
+    /// Loads a board: its columns, then the active sprint's issues (scrum)
+    /// or open work (other board types).
+    Board {
+        seq: u64,
+        board: u64,
+        sprint: usize,
+    },
+    /// Moves a card into a column by the first transition into one of its statuses.
+    MoveCard {
+        key: String,
+        statuses: Vec<String>,
+        column: String,
+    },
+    HomeSection {
+        seq: u64,
+        idx: usize,
+        jql: String,
+        limit: u32,
+    },
+    EpicProgress {
+        list: u64,
+        keys: Vec<String>,
+    },
+    PollWatched {
+        jql: String,
+    },
 }
+
+/// What a board load returns.
+#[derive(Debug, Clone, Default)]
+pub struct BoardData {
+    pub cfg: BoardConfig,
+    pub sprints: Vec<Sprint>,
+    pub sprint: usize,
+    pub issues: Vec<Issue>,
+}
+
+/// Kanban (and team-managed) boards have no sprints: show open work and
+/// anything resolved in the last two weeks, as jt does.
+pub const KANBAN_JQL: &str = "resolution = Unresolved OR resolutiondate >= -14d";
 
 #[derive(Debug)]
 pub enum Msg {
@@ -167,6 +210,23 @@ pub enum Msg {
     Done(Result<String, String>),
     /// An issue is gone; views showing it are closed.
     Deleted(Result<String, String>),
+    Projects(Result<Vec<Project>, String>),
+    Board {
+        seq: u64,
+        data: Result<BoardData, String>,
+    },
+    /// A board card move failed; the board reloads to undo it on screen.
+    MoveFailed(String),
+    HomeSection {
+        seq: u64,
+        idx: usize,
+        page: Result<SearchPage, String>,
+    },
+    EpicProgress {
+        list: u64,
+        progress: Vec<(String, (u32, u32))>,
+    },
+    Watched(Result<Vec<Issue>, String>),
 }
 
 /// What text from $EDITOR is for.
@@ -183,6 +243,7 @@ pub enum Effect {
     Open(String),
     Copy(String),
     Editor { purpose: EditFor, text: String },
+    Bell,
 }
 
 fn each(keys: &[String], mut f: impl FnMut(&str) -> Result<()>) -> Result<()> {
@@ -333,6 +394,76 @@ impl Job {
                 b.move_to_backlog(&keys),
                 format!("{} → backlog", label(&keys)),
             ),
+            Job::Projects => Msg::Projects(b.projects().map_err(e)),
+            Job::Board { seq, board, sprint } => {
+                let load = || -> Result<BoardData> {
+                    let cfg = b.board_config(board)?;
+                    if cfg.kind.eq_ignore_ascii_case("scrum") {
+                        let sprints = b.sprints(board, "active")?;
+                        if sprints.is_empty() {
+                            bail!("no active sprint on {}", cfg.name);
+                        }
+                        let sprint = sprint.min(sprints.len() - 1);
+                        let issues = b.sprint_issues(sprints[sprint].id)?;
+                        Ok(BoardData {
+                            cfg,
+                            sprints,
+                            sprint,
+                            issues,
+                        })
+                    } else {
+                        let issues = b.board_issues(board, KANBAN_JQL)?;
+                        Ok(BoardData {
+                            cfg,
+                            issues,
+                            ..Default::default()
+                        })
+                    }
+                };
+                Msg::Board {
+                    seq,
+                    data: load().map_err(e),
+                }
+            }
+            Job::MoveCard {
+                key,
+                statuses,
+                column,
+            } => {
+                let mv = || -> Result<()> {
+                    let ts = b.transitions(&key)?;
+                    let t = ts
+                        .iter()
+                        .find(|t| t.to.as_ref().is_some_and(|s| statuses.contains(&s.id)))
+                        .with_context(|| format!("{key} has no transition into {column:?}"))?;
+                    b.transition(&key, &t.id)
+                };
+                match mv() {
+                    Ok(()) => Msg::Done(Ok(format!("{key} → {column}"))),
+                    Err(err) => Msg::MoveFailed(format!("{err:#}")),
+                }
+            }
+            Job::HomeSection {
+                seq,
+                idx,
+                jql,
+                limit,
+            } => Msg::HomeSection {
+                seq,
+                idx,
+                page: b.search(&jql, None, limit).map_err(e),
+            },
+            Job::EpicProgress { list, keys } => Msg::EpicProgress {
+                list,
+                // A failed count just leaves that epic without a bar.
+                progress: keys
+                    .into_iter()
+                    .filter_map(|k| b.epic_progress(&k).ok().map(|p| (k, p)))
+                    .collect(),
+            },
+            Job::PollWatched { jql } => {
+                Msg::Watched(b.search(&jql, None, 20).map(|p| p.issues).map_err(e))
+            }
             Job::Rank {
                 keys,
                 before,
@@ -414,6 +545,11 @@ fn event_loop(
                     }
                 }
                 Effect::Copy(text) => copy(&text),
+                Effect::Bell => {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(b"\x07");
+                    let _ = out.flush();
+                }
                 Effect::Editor { purpose, text } => {
                     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
                     ratatui::restore();

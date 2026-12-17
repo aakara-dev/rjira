@@ -49,7 +49,12 @@ pub fn ago(ts: Option<&str>, now: i64) -> String {
     let Some(t) = ts.and_then(parse) else {
         return String::new();
     };
-    let s = (now - t).max(0);
+    span(now - t)
+}
+
+/// A compact duration: now, 5m, 3h, 2d, 7w or 1y (negative counts as 0).
+pub fn span(secs: i64) -> String {
+    let s = secs.max(0);
     match s {
         0..60 => "now".into(),
         60..3600 => format!("{}m", s / 60),

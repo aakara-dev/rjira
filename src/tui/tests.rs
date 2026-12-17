@@ -9,12 +9,15 @@ use serde_json::json;
 use super::{App, EditFor, Effect, Job};
 use crate::backend::Backend;
 use crate::config::Config;
-use crate::jira::{Issue, IssueTypeInfo, LinkType, SearchPage, Sprint, Transition, User};
+use crate::jira::{
+    BoardColumn, BoardConfig, Issue, IssueTypeInfo, LinkType, Project, SearchPage, Sprint,
+    Transition, User,
+};
 
 fn issue(key: &str, summary: &str, status: &str) -> Issue {
     serde_json::from_value(json!({"key": key, "fields": {
         "summary": summary,
-        "status": {"name": status, "statusCategory": {"key": "indeterminate"}},
+        "status": {"id": status_id(status), "name": status, "statusCategory": {"key": "indeterminate"}},
         "issuetype": {"name": "Story"},
         "assignee": {"accountId": "acc-ada", "displayName": "Ada Lovelace"},
         "updated": "2026-01-01T00:00:00.000+0000",
@@ -25,8 +28,18 @@ fn issue(key: &str, summary: &str, status: &str) -> Issue {
     .unwrap()
 }
 
+fn status_id(name: &str) -> &'static str {
+    match name {
+        "To Do" => "1",
+        "In Progress" => "3",
+        _ => "5",
+    }
+}
+
 #[derive(Default)]
 struct Fake {
+    /// "scrum" boards load the active sprint; anything else open work.
+    board_kind: String,
     issues: Vec<Issue>,
     /// When set, the first page returns only `page_size` issues and a token.
     page_size: Option<usize>,
@@ -82,8 +95,8 @@ impl Backend for Fake {
     fn transitions(&self, key: &str) -> Result<Vec<Transition>> {
         self.log(format!("transitions {key}"));
         Ok(serde_json::from_value(json!([
-            {"id": "11", "name": "Start work", "to": {"name": "In Progress"}},
-            {"id": "31", "name": "Done", "to": {"name": "Done"}}
+            {"id": "11", "name": "Start work", "to": {"id": "3", "name": "In Progress"}},
+            {"id": "31", "name": "Done", "to": {"id": "5", "name": "Done"}}
         ]))?)
     }
     fn transition(&self, key: &str, id: &str) -> Result<()> {
@@ -171,6 +184,7 @@ impl Backend for Fake {
             id: 7,
             name: "Sprint 7".into(),
             state: "active".into(),
+            end_date: Some("2026-12-20T10:00:00.000Z".into()),
         }])
     }
     fn move_to_sprint(&self, sprint: u64, keys: &[String]) -> Result<()> {
@@ -180,6 +194,44 @@ impl Backend for Fake {
     fn move_to_backlog(&self, keys: &[String]) -> Result<()> {
         self.log(format!("backlog {}", keys.join(",")));
         Ok(())
+    }
+    fn projects(&self) -> Result<Vec<Project>> {
+        self.log("projects".into());
+        Ok(["DATA", "OPS", "FIN"]
+            .iter()
+            .map(|k| Project {
+                key: (*k).into(),
+                name: format!("{k} team"),
+            })
+            .collect())
+    }
+    fn board_config(&self, board: u64) -> Result<BoardConfig> {
+        self.log(format!("board {board}"));
+        let col = |n: &str, id: &str| BoardColumn {
+            name: n.into(),
+            statuses: vec![id.into()],
+        };
+        Ok(BoardConfig {
+            name: "DATA board".into(),
+            kind: if self.board_kind.is_empty() {
+                "simple".into()
+            } else {
+                self.board_kind.clone()
+            },
+            columns: vec![col("To Do", "1"), col("In Progress", "3"), col("Done", "5")],
+        })
+    }
+    fn board_issues(&self, board: u64, jql: &str) -> Result<Vec<Issue>> {
+        self.log(format!("board issues {board} {jql}"));
+        Ok(self.issues.clone())
+    }
+    fn sprint_issues(&self, sprint: u64) -> Result<Vec<Issue>> {
+        self.log(format!("sprint issues {sprint}"));
+        Ok(self.issues.clone())
+    }
+    fn epic_progress(&self, epic: &str) -> Result<(u32, u32)> {
+        self.log(format!("progress {epic}"));
+        Ok((1, 3))
     }
     fn rank(&self, keys: &[String], before: Option<&str>, after: Option<&str>) -> Result<()> {
         self.log(format!(
@@ -717,4 +769,239 @@ fn create_issue_form() {
         "typing in the form must not open or copy anything: {:?}",
         h.effects
     );
+}
+
+fn cmd(h: &mut H, line: &str) {
+    h.key(KeyCode::Char(':'));
+    h.typ(line);
+    h.key(KeyCode::Enter);
+}
+
+#[test]
+fn board_groups_cards_by_status_and_moves_them() {
+    let mut fake = Fake::new(3);
+    fake.issues[0] = issue("DATA-1", "Summary 1", "To Do");
+    let mut h = H::new(fake);
+    cmd(&mut h, "board");
+    assert!(has(&h, "board 5"));
+    assert!(
+        h.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("board issues 5 resolution = Unresolved"))
+    );
+    let s = h.screen();
+    assert!(
+        s.contains("TO DO 1") && s.contains("IN PROGRESS 2") && s.contains("DONE 0"),
+        "{s}"
+    );
+    assert!(s.contains("DATA board") && s.contains("0/3 done"), "{s}");
+
+    // l to In Progress, L moves the card to Done via the transition into status 5.
+    h.key(KeyCode::Char('l'));
+    h.key(KeyCode::Char('L'));
+    assert!(has(&h, "transition DATA-2 31"), "{:?}", h.fake.calls());
+    assert!(h.screen().contains("DATA-2 → Done"));
+
+    // No transition leads into To Do: the move fails and the board reloads.
+    h.key(KeyCode::Char('l'));
+    h.key(KeyCode::Char('h'));
+    h.key(KeyCode::Char('H'));
+    let s = h.screen();
+    assert!(s.contains("has no transition into \"To Do\""), "{s}");
+    assert!(s.contains("TO DO 1"), "the failed move is undone: {s}");
+
+    h.key(KeyCode::Char('S'));
+    let s = h.screen();
+    assert!(
+        s.contains("By assignee") && s.contains("Ada Lovelace"),
+        "{s}"
+    );
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Enter);
+    assert!(
+        h.screen().contains("Load orders into the lake."),
+        "enter opens the card"
+    );
+}
+
+#[test]
+fn scrum_board_shows_the_active_sprint() {
+    let mut fake = Fake::new(2);
+    fake.board_kind = "scrum".into();
+    let mut h = H::new(fake);
+    cmd(&mut h, "board");
+    assert!(
+        has(&h, "sprints 5 active") && has(&h, "sprint issues 7"),
+        "{:?}",
+        h.fake.calls()
+    );
+    assert!(h.screen().contains("Sprint 7"));
+}
+
+#[test]
+fn home_dashboard_sections_open_issues_and_lists() {
+    let mut h = H::new(Fake::new(2));
+    cmd(&mut h, "home");
+    let s = h.screen();
+    for t in [
+        "In progress",
+        "Up next",
+        "Due this week",
+        "Watching",
+        "Reported by me",
+    ] {
+        assert!(s.contains(t), "{t}: {s}");
+    }
+    assert!(
+        h.fake
+            .calls()
+            .iter()
+            .any(|c| c.contains(r#"project = "DATA" AND reporter = currentUser()"#))
+    );
+    h.key(KeyCode::Char(']'));
+    h.key(KeyCode::Enter);
+    assert!(has(&h, "issue DATA-1"));
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('O'));
+    assert!(
+        h.screen().contains("Up next"),
+        "O opens the section as a list"
+    );
+}
+
+#[test]
+fn epics_list_shows_child_progress_and_epic_opens_children() {
+    let mut h = H::new(Fake::new(2));
+    cmd(&mut h, "epics");
+    assert!(
+        h.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with(r#"search project = "DATA" AND issuetype = Epic"#))
+    );
+    assert!(has(&h, "progress DATA-1") && has(&h, "progress DATA-2"));
+    assert!(h.screen().contains("1/3"), "{}", h.screen());
+    cmd(&mut h, "epic data-1");
+    assert!(has(&h, "search parent = DATA-1 ORDER BY rank ASC token=-"));
+}
+
+#[test]
+fn preview_pane_toggles() {
+    let mut h = H::new(Fake::new(1));
+    assert!(h.screen().contains("enter for description"));
+    h.key(KeyCode::Char('p'));
+    assert!(!h.screen().contains("enter for description"));
+}
+
+#[test]
+fn export_writes_csv_and_markdown() {
+    let dir = std::env::temp_dir().join(format!("rjira-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut h = H::new(Fake::new(2));
+    let md = dir.join("out.md");
+    cmd(&mut h, &format!("export md {}", md.display()));
+    let text = std::fs::read_to_string(&md).unwrap();
+    assert!(
+        text.starts_with("| Key | Type | Status |") && text.contains("| DATA-2 |"),
+        "{text}"
+    );
+    let csv = dir.join("out.csv");
+    cmd(&mut h, &format!("export {}", csv.display()));
+    assert!(
+        std::fs::read_to_string(&csv)
+            .unwrap()
+            .starts_with("Key,Type,Status")
+    );
+    assert!(h.screen().contains("exported 2 issues"));
+    cmd(&mut h, "export xml");
+    assert!(h.screen().contains("must be csv or md"));
+    h.key(KeyCode::Enter);
+    cmd(&mut h, "export");
+    assert!(h.screen().contains("nothing to export"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn theme_and_saved_query_update_the_config() {
+    let mut h = H::new(Fake::new(1));
+    cmd(&mut h, "theme");
+    assert!(h.screen().contains("gruvbox"));
+    h.key(KeyCode::Esc);
+    cmd(&mut h, "theme bogus");
+    assert!(h.screen().contains("unknown theme"));
+    cmd(&mut h, "theme nord");
+    assert_eq!(h.app.cfg.theme, "nord");
+    assert!(h.screen().contains("not saved: test mode"));
+    super::theme::set("tokyonight");
+
+    cmd(&mut h, "issues");
+    cmd(&mut h, "save open-data");
+    assert_eq!(
+        h.app.cfg.saved_queries["open-data"],
+        r#"project = "DATA" ORDER BY updated DESC"#
+    );
+    cmd(&mut h, "open-data");
+    assert!(h.screen().contains("open-data"));
+}
+
+#[test]
+fn project_picker_lists_every_project_and_dash_goes_back() {
+    let mut h = H::new(Fake::new(1));
+    h.ctrl('p');
+    assert!(has(&h, "projects"));
+    let s = h.screen();
+    assert!(s.contains("saved as data") && s.contains("FIN team"), "{s}");
+    assert!(
+        !s.contains("DATA team"),
+        "saved projects are not listed twice: {s}"
+    );
+    h.typ("fin");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.project, "FIN");
+    cmd(&mut h, "project -");
+    assert_eq!(h.app.project, "DATA");
+}
+
+#[test]
+fn tab_cycles_views() {
+    let mut h = H::new(Fake::new(1));
+    h.key(KeyCode::Tab);
+    assert!(h.screen().contains("DATA board"), "issues → board");
+    h.key(KeyCode::Tab);
+    assert!(h.screen().contains("Active sprint"));
+    for _ in 0..3 {
+        h.key(KeyCode::Tab);
+    }
+    assert!(h.screen().contains("In progress"), "wraps round to home");
+}
+
+#[test]
+fn watched_issue_updates_notify_after_the_first_poll() {
+    let mut h = H::new(Fake::new(2));
+    h.app.cfg.tui.bell = true;
+    h.app.watch_every = std::time::Duration::from_secs(60);
+    let poll = |h: &mut H| {
+        h.app.watch_next = std::time::Instant::now();
+        h.app.tick();
+        h.pump();
+    };
+    poll(&mut h);
+    assert!(h.fake.calls().iter().any(|c| {
+        c.contains("watcher = currentUser() OR assignee = currentUser()") && c.contains("-2m")
+    }));
+    assert!(
+        !h.screen().contains("updated ·"),
+        "the first poll is a baseline"
+    );
+    poll(&mut h);
+    assert!(!h.screen().contains("updated ·"), "nothing changed");
+    h.fake.issues[1].fields.updated = Some("2026-12-17T10:00:00.000+0000".into());
+    poll(&mut h);
+    assert!(
+        h.screen().contains("DATA-2 updated · Summary 2"),
+        "{}",
+        h.screen()
+    );
+    assert_eq!(h.effects.last(), Some(&Effect::Bell));
 }

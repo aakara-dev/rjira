@@ -49,8 +49,19 @@ fn project_clause(project: &str) -> String {
 }
 
 pub const BUILTIN: &[&str] = &[
-    "mine", "issues", "sprint", "backlog", "recent", "watching", "reported", "bugs", "updated",
+    "mine", "issues", "sprint", "backlog", "recent", "watching", "reported", "epics", "bugs",
+    "updated",
 ];
+
+/// Issues in an epic. Cloud links children with `parent` (jt's "Epic Link"
+/// is Data Center only).
+pub fn epic_children(key: &str) -> ListSpec {
+    ListSpec::new(
+        "epic",
+        format!("Epic {key}"),
+        format!("parent = {key} ORDER BY rank ASC"),
+    )
+}
 
 pub fn builtin(name: &str, project: &str) -> Option<ListSpec> {
     let p = project_clause(project);
@@ -110,6 +121,11 @@ pub fn builtin(name: &str, project: &str) -> Option<ListSpec> {
             "reported",
             "Reported by me",
             ordered("reporter = currentUser()".into(), "created DESC"),
+        ),
+        "epics" | "epic" => ListSpec::new(
+            "epics",
+            in_p("Epics"),
+            ordered(and(&[&p, "issuetype = Epic"]), "status ASC, updated DESC"),
         ),
         "bugs" => ListSpec::new(
             "bugs",

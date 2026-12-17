@@ -65,6 +65,30 @@ impl ProjectRef {
 pub struct TuiConfig {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub start: String,
+    /// How often to poll watched issues, e.g. "5m" or "30s"; "0" disables.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_interval: Option<String>,
+    /// Ring the terminal bell on notifications.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bell: bool,
+}
+
+/// Parses "90s", "5m", "1h" or "0" (off); unset means jt's default, 5m.
+pub fn parse_interval(s: Option<&str>) -> Result<std::time::Duration> {
+    let s = s.unwrap_or("5m").trim();
+    if s == "0" {
+        return Ok(std::time::Duration::ZERO);
+    }
+    let bad = || format!("bad tui.watch_interval {s:?}: use 30s, 5m, 1h or 0");
+    let (n, unit) = s.split_at(s.len().saturating_sub(1));
+    let n: u64 = n.parse().with_context(bad)?;
+    let secs = match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => anyhow::bail!(bad()),
+    };
+    Ok(std::time::Duration::from_secs(secs))
 }
 
 /// Reads an env var under the rjira prefix, then the jt and jira-cli ones, so

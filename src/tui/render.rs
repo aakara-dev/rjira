@@ -4,26 +4,17 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use super::app::{App, DetailView, LEADER, ListView, Popup, View};
+use super::app::{App, BoardView, DetailView, HomeView, LEADER, ListView, Popup, View};
 use super::time;
 use crate::jira::{Issue, adf};
 
-// tokyonight, as in jt's default theme.
-const ACCENT: Color = Color::Rgb(122, 162, 247);
-const MUTED: Color = Color::Rgb(86, 95, 137);
-const TEXT: Color = Color::Rgb(192, 202, 245);
-const GREEN: Color = Color::Rgb(158, 206, 106);
-const YELLOW: Color = Color::Rgb(224, 175, 104);
-const RED: Color = Color::Rgb(247, 118, 142);
-const CYAN: Color = Color::Rgb(125, 207, 255);
-const SEL_BG: Color = Color::Rgb(41, 46, 66);
-const BAR_BG: Color = Color::Rgb(31, 35, 53);
+use super::theme::pal;
 
 fn status_color(category: &str) -> Color {
     match category {
-        "done" => GREEN,
-        "indeterminate" => YELLOW,
-        _ => CYAN,
+        "done" => pal().success,
+        "indeterminate" => pal().warn,
+        _ => pal().info,
     }
 }
 
@@ -40,7 +31,7 @@ fn fit(s: &str, w: usize) -> String {
 }
 
 fn muted(s: impl Into<String>) -> Span<'static> {
-    Span::styled(s.into(), Style::new().fg(MUTED))
+    Span::styled(s.into(), Style::new().fg(pal().muted))
 }
 
 impl App {
@@ -50,7 +41,25 @@ impl App {
         self.page_rows = body.height.saturating_sub(1) as usize;
         let now = time::now();
         match self.stack.last_mut() {
-            Some(View::List(l)) => render_list(f, body, l, now),
+            Some(View::List(l)) => {
+                // The preview pane needs room; jt shows it from 110 columns.
+                if self.preview && body.width >= 110 {
+                    let [left, sep, right] = Layout::horizontal([
+                        Constraint::Percentage(60),
+                        Constraint::Length(1),
+                        Constraint::Min(10),
+                    ])
+                    .areas(body);
+                    render_list(f, left, l, now);
+                    let bar: Vec<Line> = (0..sep.height).map(|_| Line::from(muted("│"))).collect();
+                    f.render_widget(Paragraph::new(bar), sep);
+                    render_preview(f, right, l.selected(), now);
+                } else {
+                    render_list(f, body, l, now);
+                }
+            }
+            Some(View::Board(b)) => render_board(f, body, b),
+            Some(View::Home(h)) => render_home(f, body, h, now),
             Some(View::Detail(d)) => render_detail(f, body, d, &self.cfg.browse_url(&d.key), now),
             None => {}
         }
@@ -65,14 +74,16 @@ impl App {
             .map(|v| match v {
                 View::List(l) => l.spec.title.clone(),
                 View::Detail(d) => d.key.clone(),
+                View::Board(b) => b.title(),
+                View::Home(_) => "My work".into(),
             })
             .collect();
         let mut left = vec![
             Span::styled(
                 " rjira ",
                 Style::new()
-                    .fg(BAR_BG)
-                    .bg(ACCENT)
+                    .fg(pal().bar_bg)
+                    .bg(pal().accent)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -84,14 +95,17 @@ impl App {
                         &self.project
                     }
                 ),
-                Style::new().fg(TEXT).bg(SEL_BG),
+                Style::new().fg(pal().text).bg(pal().sel_bg),
             ),
-            Span::styled(format!(" {}", crumbs.join(" › ")), Style::new().fg(MUTED)),
+            Span::styled(
+                format!(" {}", crumbs.join(" › ")),
+                Style::new().fg(pal().muted),
+            ),
         ];
         let right = match &self.toast {
             Some(t) => Span::styled(
                 format!("{} ", t.text),
-                Style::new().fg(if t.err { RED } else { GREEN }),
+                Style::new().fg(if t.err { pal().error } else { pal().success }),
             ),
             // Write actions only live behind keys, so name them whenever an
             // issue is selected; otherwise the UI reads as view-only.
@@ -99,6 +113,12 @@ impl App {
                 "{} marked · t a A W m B act on all · esc clears ",
                 self.marked()
             )),
+            None if matches!(self.stack.last(), Some(View::Board(_))) => {
+                muted("h/l column · H/L move card · S stats · t c a e · ? keys ")
+            }
+            None if matches!(self.stack.last(), Some(View::Home(_))) => {
+                muted("[ ] section · O as list · enter open · tab views · ? keys ")
+            }
             None if self.selected().is_some() => {
                 muted("t status · c comment · e edit · a assign · w log · o browser · ? keys ")
             }
@@ -114,7 +134,7 @@ impl App {
         ));
         left.push(right);
         f.render_widget(
-            Paragraph::new(Line::from(left)).style(Style::new().bg(BAR_BG)),
+            Paragraph::new(Line::from(left)).style(Style::new().bg(pal().bar_bg)),
             area,
         );
     }
@@ -134,7 +154,7 @@ impl App {
                     area,
                     "command",
                     vec![Line::from(vec![
-                        Span::styled(":", Style::new().fg(ACCENT)),
+                        Span::styled(":", Style::new().fg(pal().accent)),
                         Span::raw(format!("{line}█")),
                     ])],
                 );
@@ -142,6 +162,13 @@ impl App {
             Popup::Help => {
                 let rows: &[(&str, &str)] = &[
                     ("j/k ↓/↑  gg/G  ctrl+d/u", "move"),
+                    ("tab", "cycle home, issues, board, sprint, backlog, recent"),
+                    ("p", "toggle the preview pane (110+ columns)"),
+                    (
+                        "board: h/l  H/L  [ ]  S",
+                        "column · move card · sprint · stats",
+                    ),
+                    ("home: [ ]  O", "next/prev section · open section as list"),
                     ("enter / l", "open issue"),
                     ("esc / h / q", "back (q quits at the top)"),
                     ("/", "filter the list"),
@@ -162,7 +189,11 @@ impl App {
                     ("space", "menu: lists, other user, project"),
                     (
                         ":",
-                        "command: :mine :user NAME :project KEY :query JQL :KEY-12",
+                        "command: :mine :user NAME :project KEY|- :query JQL :KEY-12",
+                    ),
+                    (
+                        ":home :board :epics",
+                        ":epic KEY  :save NAME  :theme  :export csv|md [path]",
                     ),
                     ("ctrl+k", "search: text, #12, >JQL, @name, *saved"),
                     ("ctrl+p", "switch project"),
@@ -173,7 +204,7 @@ impl App {
                     .iter()
                     .map(|(k, d)| {
                         Line::from(vec![
-                            Span::styled(fit(k, 26), Style::new().fg(ACCENT)),
+                            Span::styled(fit(k, 26), Style::new().fg(pal().accent)),
                             Span::raw(*d),
                         ])
                     })
@@ -185,12 +216,47 @@ impl App {
                     lines,
                 );
             }
+            Popup::Stats {
+                title,
+                sections,
+                done,
+                total,
+            } => {
+                let pct = if *total > 0 { done * 100 / total } else { 0 };
+                let mut lines = vec![Line::from(vec![
+                    Span::styled(
+                        format!("{pct}% done"),
+                        Style::new().fg(pal().accent).add_modifier(Modifier::BOLD),
+                    ),
+                    muted(format!("  {done} of {total} issues")),
+                ])];
+                for (name, rows) in sections {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::from(Span::styled(
+                        name.clone(),
+                        Style::new().fg(pal().accent2).add_modifier(Modifier::BOLD),
+                    )));
+                    for (label, d, t) in rows {
+                        let mut l = vec![Span::raw(format!("{} ", fit(label, 22)))];
+                        l.extend(bar(*d, *t, 20));
+                        l.push(muted(format!(" {d}/{t}")));
+                        lines.push(Line::from(l));
+                    }
+                }
+                let h = lines.len() as u16 + 2;
+                draw_box(
+                    f,
+                    centered(body, 60, h),
+                    &format!("stats · {title} · any key closes"),
+                    lines,
+                );
+            }
             Popup::Leader => {
                 let lines = LEADER
                     .iter()
                     .map(|(k, d, _)| {
                         Line::from(vec![
-                            Span::styled(format!(" {k}  "), Style::new().fg(ACCENT)),
+                            Span::styled(format!(" {k}  "), Style::new().fg(pal().accent)),
                             Span::raw(*d),
                         ])
                     })
@@ -207,13 +273,13 @@ impl App {
                 let mut lines: Vec<Line> =
                     text.split('\n').map(|l| Line::raw(l.to_owned())).collect();
                 if let Some(last) = lines.last_mut() {
-                    last.push_span(Span::styled("█", Style::new().fg(ACCENT)));
+                    last.push_span(Span::styled("█", Style::new().fg(pal().accent)));
                 }
                 f.render_widget(Clear, area);
                 f.render_widget(
                     Paragraph::new(lines).wrap(Wrap { trim: false }).block(
                         Block::bordered()
-                            .border_style(Style::new().fg(ACCENT))
+                            .border_style(Style::new().fg(pal().accent))
                             .title(format!(" comment on {key} "))
                             .title_bottom(" ctrl+s send · enter new line · esc cancel "),
                     ),
@@ -224,7 +290,7 @@ impl App {
                 let shown = p.shown();
                 let mut lines = vec![
                     Line::from(vec![
-                        Span::styled("› ", Style::new().fg(ACCENT)),
+                        Span::styled("› ", Style::new().fg(pal().accent)),
                         Span::raw(format!("{}█", p.query)),
                     ]),
                     Line::raw(""),
@@ -242,11 +308,11 @@ impl App {
                 for (i, it) in shown.iter().enumerate() {
                     let style = if i == p.cursor {
                         Style::new()
-                            .bg(SEL_BG)
-                            .fg(TEXT)
+                            .bg(pal().sel_bg)
+                            .fg(pal().text)
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::new().fg(TEXT)
+                        Style::new().fg(pal().text)
                     };
                     lines.push(Line::from(vec![
                         Span::styled(format!(" {} ", it.label), style),
@@ -266,7 +332,7 @@ impl App {
                     centered(body, 80, 3),
                     title,
                     vec![Line::from(vec![
-                        Span::styled("› ", Style::new().fg(ACCENT)),
+                        Span::styled("› ", Style::new().fg(pal().accent)),
                         Span::raw(format!("{text}█")),
                     ])],
                 );
@@ -277,12 +343,12 @@ impl App {
                 f.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         text.clone(),
-                        Style::new().fg(TEXT),
+                        Style::new().fg(pal().text),
                     )))
                     .wrap(Wrap { trim: true })
                     .block(
                         Block::bordered()
-                            .border_style(Style::new().fg(RED))
+                            .border_style(Style::new().fg(pal().error))
                             .title(" confirm "),
                     ),
                     area,
@@ -291,9 +357,9 @@ impl App {
             Popup::Create(c) => {
                 let focus = |i: u8| {
                     if c.focus == i {
-                        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+                        Style::new().fg(pal().accent).add_modifier(Modifier::BOLD)
                     } else {
-                        Style::new().fg(MUTED)
+                        Style::new().fg(pal().muted)
                     }
                 };
                 let cursor = |i: u8| if c.focus == i { "█" } else { "" };
@@ -305,11 +371,14 @@ impl App {
                 let mut lines = vec![
                     Line::from(vec![
                         Span::styled(" Type     ", focus(0)),
-                        Span::styled(format!("‹ {kind} ›"), Style::new().fg(TEXT)),
+                        Span::styled(format!("‹ {kind} ›"), Style::new().fg(pal().text)),
                     ]),
                     Line::from(vec![
                         Span::styled(" Summary  ", focus(1)),
-                        Span::styled(format!("{}{}", c.summary, cursor(1)), Style::new().fg(TEXT)),
+                        Span::styled(
+                            format!("{}{}", c.summary, cursor(1)),
+                            Style::new().fg(pal().text),
+                        ),
                     ]),
                     Line::raw(""),
                     Line::from(Span::styled(" Description", focus(2))),
@@ -325,7 +394,7 @@ impl App {
                 f.render_widget(
                     Paragraph::new(lines).wrap(Wrap { trim: false }).block(
                         Block::bordered()
-                            .border_style(Style::new().fg(ACCENT))
+                            .border_style(Style::new().fg(pal().accent))
                             .title(format!(" new issue in {} ", c.project))
                             .title_bottom(" tab next · ←/→ type · ctrl+e $EDITOR · ctrl+s create · esc cancel "),
                     ),
@@ -335,7 +404,7 @@ impl App {
             Popup::Search(s) => {
                 let mut lines = vec![
                     Line::from(vec![
-                        Span::styled("› ", Style::new().fg(ACCENT)),
+                        Span::styled("› ", Style::new().fg(pal().accent)),
                         Span::raw(format!("{}█", s.input)),
                     ]),
                     Line::raw(""),
@@ -349,13 +418,13 @@ impl App {
                 }
                 for (i, is) in s.results.iter().enumerate() {
                     let style = if i == s.cursor {
-                        Style::new().bg(SEL_BG).add_modifier(Modifier::BOLD)
+                        Style::new().bg(pal().sel_bg).add_modifier(Modifier::BOLD)
                     } else {
                         Style::new()
                     };
                     lines.push(Line::from(vec![
-                        Span::styled(format!(" {} ", fit(&is.key, 10)), style.fg(ACCENT)),
-                        Span::styled(is.fields.summary.clone(), style.fg(TEXT)),
+                        Span::styled(format!(" {} ", fit(&is.key, 10)), style.fg(pal().accent)),
+                        Span::styled(is.fields.summary.clone(), style.fg(pal().text)),
                     ]));
                 }
                 let area = centered(body, 90, (lines.len() as u16 + 2).clamp(8, 24));
@@ -363,7 +432,7 @@ impl App {
                 f.render_widget(
                     Paragraph::new(lines).block(
                         Block::bordered()
-                            .border_style(Style::new().fg(ACCENT))
+                            .border_style(Style::new().fg(pal().accent))
                             .title(" search ")
                             .title_bottom(" enter open · ctrl+o browser · ctrl+q as list · esc "),
                     ),
@@ -390,7 +459,7 @@ fn draw_box(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line>) {
     f.render_widget(
         Paragraph::new(lines).block(
             Block::bordered()
-                .border_style(Style::new().fg(ACCENT))
+                .border_style(Style::new().fg(pal().accent))
                 .title(format!(" {title} ")),
         ),
         area,
@@ -412,12 +481,12 @@ fn render_list(f: &mut Frame, area: Rect, l: &mut ListView, now: i64) {
     };
     let mut header = vec![Span::styled(
         format!(" {} ({count}{more}{marks}) ", l.spec.title),
-        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Style::new().fg(pal().accent).add_modifier(Modifier::BOLD),
     )];
     if l.filtering || !l.filter.is_empty() {
         header.push(Span::styled(
             format!(" /{}{} ", l.filter, if l.filtering { "█" } else { "" }),
-            Style::new().fg(YELLOW),
+            Style::new().fg(pal().warn),
         ));
     }
     header.push(muted(format!(" {}", l.spec.jql)));
@@ -431,7 +500,9 @@ fn render_list(f: &mut Frame, area: Rect, l: &mut ListView, now: i64) {
     }
     if vis.is_empty() {
         let msg = match (&l.error, l.loading) {
-            (Some(e), _) => Line::from(Span::styled(format!("  {e}"), Style::new().fg(RED))),
+            (Some(e), _) => {
+                Line::from(Span::styled(format!("  {e}"), Style::new().fg(pal().error)))
+            }
             (None, true) => Line::from(muted("  loading…")),
             (None, false) => Line::from(muted("  no issues")),
         };
@@ -451,7 +522,7 @@ fn render_list(f: &mut Frame, area: Rect, l: &mut ListView, now: i64) {
         let selected = row == l.cursor;
         let marked = l.marked.contains(&is.key);
         let base = if selected {
-            Style::new().bg(SEL_BG)
+            Style::new().bg(pal().sel_bg)
         } else {
             Style::new()
         };
@@ -463,11 +534,11 @@ fn render_list(f: &mut Frame, area: Rect, l: &mut ListView, now: i64) {
                     (false, true) => " ●",
                     (false, false) => "  ",
                 },
-                base.fg(if marked { YELLOW } else { ACCENT }),
+                base.fg(if marked { pal().warn } else { pal().accent }),
             ),
             Span::styled(
                 fit(&is.key, key_w),
-                base.fg(ACCENT).add_modifier(if selected {
+                base.fg(pal().accent).add_modifier(if selected {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
@@ -479,13 +550,26 @@ fn render_list(f: &mut Frame, area: Rect, l: &mut ListView, now: i64) {
                 base.fg(status_color(is.status_category())),
             ),
             Span::styled(" ", base),
-            Span::styled(fit(&is.fields.summary, summary_w), base.fg(TEXT)),
+            Span::styled(fit(&is.fields.summary, summary_w), base.fg(pal().text)),
             Span::styled(" ", base),
-            Span::styled(fit(is.assignee(), who_w), base.fg(MUTED)),
+            match l.progress.get(&is.key) {
+                Some(&(d, t)) if l.spec.name == "epics" => {
+                    let mut spans = bar(d as usize, t as usize, 6);
+                    spans.push(Span::styled(
+                        fit(&format!(" {d}/{t}"), who_w.saturating_sub(6)),
+                        base.fg(pal().muted),
+                    ));
+                    Span::styled(
+                        spans.iter().map(|s| s.content.as_ref()).collect::<String>(),
+                        base.fg(pal().success),
+                    )
+                }
+                _ => Span::styled(fit(is.assignee(), who_w), base.fg(pal().muted)),
+            },
             Span::styled(" ", base),
             Span::styled(
                 fit(&time::ago(is.fields.updated.as_deref(), now), age_w),
-                base.fg(MUTED),
+                base.fg(pal().muted),
             ),
             Span::styled(" ", base),
         ]));
@@ -499,7 +583,7 @@ fn render_list(f: &mut Frame, area: Rect, l: &mut ListView, now: i64) {
 fn render_detail(f: &mut Frame, area: Rect, d: &mut DetailView, url: &str, now: i64) {
     let Some(is) = &d.issue else {
         let line = match &d.error {
-            Some(e) => Line::from(Span::styled(format!("  {e}"), Style::new().fg(RED))),
+            Some(e) => Line::from(Span::styled(format!("  {e}"), Style::new().fg(pal().error))),
             None => Line::from(muted(format!("  loading {}…", d.key))),
         };
         f.render_widget(Paragraph::new(line), area);
@@ -510,7 +594,7 @@ fn render_detail(f: &mut Frame, area: Rect, d: &mut DetailView, url: &str, now: 
         Line::from(vec![
             Span::styled(
                 format!(" {} ", is.key),
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::new().fg(pal().accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {} ", is.status()),
@@ -532,7 +616,7 @@ fn render_detail(f: &mut Frame, area: Rect, d: &mut DetailView, url: &str, now: 
         Line::raw(""),
         Line::from(Span::styled(
             format!(" {}", fl.summary),
-            Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
+            Style::new().fg(pal().text).add_modifier(Modifier::BOLD),
         )),
         Line::raw(""),
     ];
@@ -580,13 +664,13 @@ fn render_detail(f: &mut Frame, area: Rect, d: &mut DetailView, url: &str, now: 
     for (k, v) in meta {
         lines.push(Line::from(vec![
             muted(format!(" {} ", fit(k, 11))),
-            Span::styled(v, Style::new().fg(TEXT)),
+            Span::styled(v, Style::new().fg(pal().text)),
         ]));
     }
     let section = |title: String| {
         Line::from(Span::styled(
             format!(" {title}"),
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::new().fg(pal().accent).add_modifier(Modifier::BOLD),
         ))
     };
     lines.push(Line::raw(""));
@@ -602,12 +686,12 @@ fn render_detail(f: &mut Frame, area: Rect, d: &mut DetailView, url: &str, now: 
     let row = |rel: &str, i: &Issue| {
         Line::from(vec![
             muted(format!("   {} ", fit(rel, 16))),
-            Span::styled(format!("{} ", i.key), Style::new().fg(ACCENT)),
+            Span::styled(format!("{} ", i.key), Style::new().fg(pal().accent)),
             Span::styled(
                 format!("{} ", i.status()),
                 Style::new().fg(status_color(i.status_category())),
             ),
-            Span::styled(i.fields.summary.clone(), Style::new().fg(TEXT)),
+            Span::styled(i.fields.summary.clone(), Style::new().fg(pal().text)),
         ])
     };
     if !fl.issue_links.is_empty() {
@@ -640,7 +724,7 @@ fn render_detail(f: &mut Frame, area: Rect, d: &mut DetailView, url: &str, now: 
                         "   {}",
                         cm.author.as_ref().map_or("?", |u| u.display_name.as_str())
                     ),
-                    Style::new().fg(CYAN),
+                    Style::new().fg(pal().info),
                 ),
                 muted(format!(" · {}", time::ago(Some(&cm.created), now))),
             ]));
@@ -659,4 +743,322 @@ fn render_detail(f: &mut Frame, area: Rect, d: &mut DetailView, url: &str, now: 
             .scroll((d.scroll, 0)),
         area,
     );
+}
+
+/// A completion bar: `done` of `total` as ━ in green, the rest as ─.
+fn bar(done: usize, total: usize, width: usize) -> Vec<Span<'static>> {
+    if total == 0 {
+        return vec![muted("─".repeat(width))];
+    }
+    let filled = (done * width / total).min(width);
+    vec![
+        Span::styled("━".repeat(filled), Style::new().fg(pal().success)),
+        muted("─".repeat(width - filled)),
+    ]
+}
+
+fn initials(name: &str) -> String {
+    let s: String = name
+        .split_whitespace()
+        .filter_map(|p| p.chars().next())
+        .take(2)
+        .collect();
+    if s.is_empty() {
+        "--".into()
+    } else {
+        s.to_uppercase()
+    }
+}
+
+fn render_preview(f: &mut Frame, area: Rect, issue: Option<&Issue>, now: i64) {
+    let Some(is) = issue else { return };
+    let w = area.width.saturating_sub(2) as usize;
+    let kv = |k: &str, v: &str| {
+        Line::from(vec![
+            muted(format!(" {}", fit(k, 10))),
+            Span::styled(
+                fit(if v.is_empty() { "–" } else { v }, w.saturating_sub(10)),
+                Style::new().fg(pal().text),
+            ),
+        ])
+    };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", is.key),
+                Style::new().fg(pal().accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                is.status().to_owned(),
+                Style::new().fg(status_color(is.status_category())),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!(" {}", is.fields.summary),
+            Style::new().fg(pal().text).add_modifier(Modifier::BOLD),
+        )),
+        Line::raw(""),
+        kv("Type", is.kind()),
+        kv("Priority", is.priority()),
+        kv("Assignee", is.assignee()),
+        kv(
+            "Reporter",
+            is.fields
+                .reporter
+                .as_ref()
+                .map_or("", |u| u.display_name.as_str()),
+        ),
+        kv("Labels", &is.fields.labels.join(", ")),
+        kv("Updated", &time::ago(is.fields.updated.as_deref(), now)),
+        Line::raw(""),
+        Line::from(muted(" enter for description and comments")),
+    ];
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn render_board(f: &mut Frame, area: Rect, b: &mut BoardView) {
+    if b.columns.is_empty() {
+        let line = match (&b.error, b.loading) {
+            (Some(e), _) => {
+                Line::from(Span::styled(format!("  {e}"), Style::new().fg(pal().error)))
+            }
+            (None, true) => Line::from(muted("  loading board…")),
+            (None, false) => Line::from(muted("  board has no columns")),
+        };
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
+    // Header: title, sprint info, progress.
+    let (done, total) = b.progress();
+    let mut left = vec![Span::styled(
+        format!(" {} ", b.title()),
+        Style::new().fg(pal().accent).add_modifier(Modifier::BOLD),
+    )];
+    match b.sprints.get(b.sprint) {
+        Some(s) => {
+            if let Some(end) = s.end_date.as_deref().and_then(time::parse) {
+                let left_s = end - time::now();
+                let when = time::span(left_s.abs());
+                left.push(muted(if left_s >= 0 {
+                    format!(" {when} left")
+                } else {
+                    format!(" {when} overdue")
+                }));
+            }
+            if b.sprints.len() > 1 {
+                left.push(muted(format!(
+                    "  sprint {}/{}  [ ]",
+                    b.sprint + 1,
+                    b.sprints.len()
+                )));
+            }
+        }
+        None => left.push(muted(format!(
+            " {}",
+            b.cfg.as_ref().map_or("", |c| c.kind.as_str())
+        ))),
+    }
+    let mut right = bar(done, total, 24);
+    right.push(muted(format!(" {done}/{total} done")));
+    if b.unmapped > 0 {
+        right.push(Span::styled(
+            format!("  {} not on board", b.unmapped),
+            Style::new().fg(pal().warn),
+        ));
+    }
+    if b.loading {
+        right.push(Span::styled(" ⟳", Style::new().fg(pal().warn)));
+    }
+    let used: usize = left
+        .iter()
+        .chain(right.iter())
+        .map(|s| s.content.chars().count())
+        .sum();
+    left.push(Span::raw(
+        " ".repeat((area.width as usize).saturating_sub(used + 1)),
+    ));
+    left.extend(right);
+    let [head, _, body] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    f.render_widget(Paragraph::new(Line::from(left)), head);
+
+    // As many columns as fit (26+ wide), scrolled to keep the selected one.
+    let n = b.columns.len();
+    let visible = (body.width as usize / 26).clamp(1, n);
+    let first = b.col.saturating_sub(visible / 2).min(n - visible);
+    let widths = vec![Constraint::Fill(1); visible];
+    let cols = Layout::horizontal(widths).spacing(1).split(body);
+    const CARD_H: u16 = 4;
+    for (slot, ci) in (first..first + visible).enumerate() {
+        let area = cols[slot];
+        let selected_col = ci == b.col;
+        let c = &mut b.columns[ci];
+        let head_style = if selected_col {
+            Style::new()
+                .bg(pal().accent)
+                .fg(pal().bar_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+                .bg(pal().bar_bg)
+                .fg(pal().text)
+                .add_modifier(Modifier::BOLD)
+        };
+        let title = fit(
+            &format!(" {} {}", c.name.to_uppercase(), c.issues.len()),
+            area.width as usize,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(title, head_style))),
+            Rect { height: 1, ..area },
+        );
+        let slots = ((area.height.saturating_sub(2)) / CARD_H).max(1) as usize;
+        if selected_col {
+            if b.row < c.offset {
+                c.offset = b.row;
+            } else if b.row >= c.offset + slots {
+                c.offset = b.row + 1 - slots;
+            }
+        }
+        if c.issues.is_empty() {
+            f.render_widget(
+                Paragraph::new(muted(" empty")),
+                Rect {
+                    y: area.y + 1,
+                    height: 1,
+                    ..area
+                },
+            );
+        }
+        for (i, is) in c.issues.iter().enumerate().skip(c.offset).take(slots) {
+            let y = area.y + 1 + (i - c.offset) as u16 * CARD_H;
+            if y + CARD_H > area.bottom() {
+                break;
+            }
+            let sel = selected_col && i == b.row;
+            let inner_w = area.width.saturating_sub(4) as usize;
+            let who = initials(is.assignee());
+            let top_left = is.key.clone();
+            let pad = inner_w.saturating_sub(top_left.chars().count() + who.chars().count());
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        top_left,
+                        Style::new().fg(pal().accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(who, Style::new().fg(pal().accent2)),
+                ]),
+                Line::from(Span::styled(
+                    fit(&is.fields.summary, inner_w),
+                    Style::new().fg(pal().text),
+                )),
+            ];
+            let block = Block::bordered()
+                .border_type(ratatui::widgets::BorderType::Rounded)
+                .border_style(Style::new().fg(if sel { pal().accent } else { pal().sel_bg }))
+                .padding(ratatui::widgets::Padding::horizontal(1));
+            let style = if sel {
+                Style::new().bg(pal().sel_bg)
+            } else {
+                Style::new()
+            };
+            f.render_widget(
+                Paragraph::new(lines).block(block).style(style),
+                Rect {
+                    x: area.x,
+                    y,
+                    width: area.width,
+                    height: CARD_H,
+                },
+            );
+        }
+        let more = c.issues.len().saturating_sub(c.offset + slots);
+        if more > 0 {
+            let y = area.y + 1 + slots as u16 * CARD_H;
+            if y < area.bottom() {
+                f.render_widget(
+                    Paragraph::new(muted(format!(" ↓ {more} more"))),
+                    Rect {
+                        y,
+                        height: 1,
+                        ..area
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn render_home(f: &mut Frame, area: Rect, h: &mut HomeView, now: i64) {
+    let w = area.width as usize;
+    let summary_w = w.saturating_sub(2 + 10 + 1 + 14 + 1 + 4 + 2);
+    let mut lines: Vec<Line> = Vec::new();
+    let (mut sel_line, mut row) = (0, 0);
+    for sec in &h.sections {
+        let count = match (&sec.error, sec.loading) {
+            (Some(e), _) => Span::styled(format!("✖ {e}"), Style::new().fg(pal().error)),
+            (None, true) => Span::styled("⟳", Style::new().fg(pal().warn)),
+            (None, false) => muted(format!(
+                "{}{}",
+                sec.issues.len(),
+                if sec.more { "+" } else { "" }
+            )),
+        };
+        let title = format!(" {} ", sec.title);
+        let rule = w.saturating_sub(title.chars().count() + count.content.chars().count() + 2);
+        lines.push(Line::from(vec![
+            Span::styled(
+                title,
+                Style::new().fg(pal().accent2).add_modifier(Modifier::BOLD),
+            ),
+            count,
+            muted(format!(" {}", "─".repeat(rule))),
+        ]));
+        if sec.issues.is_empty() && !sec.loading && sec.error.is_none() {
+            lines.push(Line::from(muted("   nothing here")));
+        }
+        for is in &sec.issues {
+            // Compare rows, not issues: one issue can be in several sections.
+            let selected = row == h.cursor;
+            if selected {
+                sel_line = lines.len();
+            }
+            let base = if selected {
+                Style::new().bg(pal().sel_bg)
+            } else {
+                Style::new()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(if selected { " ▌" } else { "  " }, base.fg(pal().accent)),
+                Span::styled(fit(&is.key, 10), base.fg(pal().accent)),
+                Span::styled(" ", base),
+                Span::styled(fit(&is.fields.summary, summary_w), base.fg(pal().text)),
+                Span::styled(" ", base),
+                Span::styled(
+                    fit(is.status(), 14),
+                    base.fg(status_color(is.status_category())),
+                ),
+                Span::styled(" ", base),
+                Span::styled(
+                    fit(&time::ago(is.fields.updated.as_deref(), now), 4),
+                    base.fg(pal().muted),
+                ),
+            ]));
+            row += 1;
+        }
+        lines.push(Line::raw(""));
+    }
+    let height = area.height as usize;
+    let start = if sel_line >= height {
+        sel_line + 2 - height
+    } else {
+        0
+    };
+    let lines: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
+    f.render_widget(Paragraph::new(lines), area);
 }

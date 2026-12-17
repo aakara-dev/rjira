@@ -639,7 +639,8 @@ fn run(cli: Cli) -> Result<()> {
 fn ui(sel: Option<&str>, key: Option<String>) -> Result<()> {
     let (cfg, client) = connect()?;
     let project = cfg.project_key(sel);
-    let app = tui::App::new(cfg, project, key);
+    let mut app = tui::App::new(cfg, project, key);
+    app.persist = true;
     tui::run(app, std::sync::Arc::new(client))
 }
 
