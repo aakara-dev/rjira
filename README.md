@@ -283,7 +283,7 @@ It starts with DATA-1..3; state is lost when it exits.
 ```sh
 # bump version in Cargo.toml, commit, then:
 git tag v0.2.0 && git push origin main v0.2.0
-gh run watch                                  # builds 3 targets, publishes the release
+gh run watch                                  # builds Linux, publishes the release; then scripts/release-mac.sh vX.Y.Z
 scripts/update-tap.sh v0.2.0                  # writes Formula/rjira.rb in aakara-dev/homebrew-tap
 brew update && brew upgrade rjira
 ```
