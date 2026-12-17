@@ -1,0 +1,132 @@
+//! Jira Cloud REST v3 shapes: only the fields rjira reads.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Issue {
+    pub key: String,
+    #[serde(default)]
+    pub fields: Fields,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Fields {
+    pub summary: String,
+    pub status: Option<Status>,
+    #[serde(rename = "issuetype")]
+    pub issue_type: Option<Named>,
+    pub priority: Option<Named>,
+    pub assignee: Option<User>,
+    pub reporter: Option<User>,
+    pub labels: Vec<String>,
+    pub components: Vec<Named>,
+    pub parent: Option<Box<Issue>>,
+    pub created: Option<String>,
+    pub updated: Option<String>,
+    /// Atlassian Document Format; rendered by `adf`.
+    pub description: Option<Value>,
+    pub comment: Option<CommentPage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Status {
+    pub name: String,
+    pub status_category: Option<StatusCategory>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatusCategory {
+    /// "new", "indeterminate" or "done".
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Named {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct User {
+    pub account_id: String,
+    pub display_name: String,
+    pub email_address: Option<String>,
+    /// "atlassian" for people; apps and bots have other values.
+    pub account_type: Option<String>,
+    pub active: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CommentPage {
+    pub comments: Vec<Comment>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Comment {
+    pub author: Option<User>,
+    pub body: Value,
+    pub created: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Transition {
+    pub id: String,
+    pub name: String,
+    pub to: Option<Status>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SearchPage {
+    pub issues: Vec<Issue>,
+    pub next_page_token: Option<String>,
+    pub is_last: Option<bool>,
+}
+
+impl SearchPage {
+    pub fn has_more(&self) -> bool {
+        self.next_page_token.is_some() && self.is_last != Some(true)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ServerInfo {
+    pub version: String,
+    pub deployment_type: String,
+}
+
+impl Issue {
+    pub fn status(&self) -> &str {
+        self.fields.status.as_ref().map_or("", |s| s.name.as_str())
+    }
+
+    pub fn status_category(&self) -> &str {
+        self.fields
+            .status
+            .as_ref()
+            .and_then(|s| s.status_category.as_ref())
+            .map_or("", |c| c.key.as_str())
+    }
+
+    pub fn assignee(&self) -> &str {
+        self.fields.assignee.as_ref().map_or("", |u| u.display_name.as_str())
+    }
+
+    pub fn kind(&self) -> &str {
+        self.fields.issue_type.as_ref().map_or("", |t| t.name.as_str())
+    }
+
+    pub fn priority(&self) -> &str {
+        self.fields.priority.as_ref().map_or("", |p| p.name.as_str())
+    }
+}
